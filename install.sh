@@ -27,7 +27,9 @@ esac
 TARGET="${ARCH}-${OS}"
 
 log "resolving latest release"
-VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+# /releases/latest 404s while every release is marked prerelease, so resolve
+# from the list endpoint (newest first, prereleases included) instead.
+VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=5" \
   | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
 [ -n "$VERSION" ] || err "could not resolve the latest release — is the repo public yet?"
 VERSION="${VERSION#v}"
