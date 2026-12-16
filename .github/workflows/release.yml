@@ -1,0 +1,76 @@
+name: release
+
+# One Ubuntu runner, one `zig build` per target: 3 OS x 2 arch, no emulation.
+# Push a v* tag to cut a release; workflow_dispatch smoke-builds the matrix.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-gnu
+          - aarch64-linux-gnu
+          - x86_64-macos
+          - aarch64-macos
+          - x86_64-windows
+          - aarch64-windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} --summary all
+
+      - name: Package
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARGET="${{ matrix.target }}"
+          STAGE="spinip-${VERSION}-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp README.md LICENSE "${STAGE}/"
+          if [[ "${TARGET}" == *windows* ]]; then
+            cp zig-out/bin/spinip.exe "${STAGE}/"
+            zip -r "${STAGE}.zip" "${STAGE}"
+            sha256sum "${STAGE}.zip" > "${STAGE}.zip.sha256"
+          else
+            cp zig-out/bin/spinip "${STAGE}/"
+            tar -czf "${STAGE}.tar.gz" "${STAGE}"
+            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spinip-${{ matrix.target }}
+          path: |
+            spinip-*.tar.gz
+            spinip-*.tar.gz.sha256
+            spinip-*.zip
+            spinip-*.zip.sha256
+
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            spinip-*.tar.gz
+            spinip-*.tar.gz.sha256
+            spinip-*.zip
+            spinip-*.zip.sha256

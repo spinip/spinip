@@ -1,0 +1,61 @@
+#!/bin/sh
+# spinip installer — fetches a prebuilt binary from GitHub Releases.
+#   curl -fsSL https://spinip.github.io/install.sh | sh
+set -eu
+
+REPO="spinip/spinip"
+INSTALL_DIR="${SPINIP_INSTALL_DIR:-${HOME}/.local/bin}"
+
+log() { printf '==> %s\n' "$*"; }
+err() { printf 'spinip: error: %s\n' "$*" >&2; exit 1; }
+
+command -v curl >/dev/null 2>&1 || err "curl is required"
+command -v tar >/dev/null 2>&1 || err "tar is required"
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS" in
+  Darwin) OS='macos' ;;
+  Linux)  OS='linux' ;;
+  *) err "unsupported OS: $OS — on Windows, download the .zip from https://github.com/${REPO}/releases" ;;
+esac
+case "$ARCH" in
+  x86_64 | amd64)  ARCH='x86_64' ;;
+  aarch64 | arm64) ARCH='aarch64' ;;
+  *) err "unsupported architecture: $ARCH" ;;
+esac
+TARGET="${ARCH}-${OS}"
+
+log "resolving latest release"
+VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+  | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+[ -n "$VERSION" ] || err "could not resolve the latest release — is the repo public yet?"
+VERSION="${VERSION#v}"
+
+BASE="spinip-${VERSION}-${TARGET}"
+URL="https://github.com/${REPO}/releases/download/v${VERSION}/${BASE}.tar.gz"
+SHA_URL="${URL}.sha256"
+
+TMPDIR_INSTALL="$(mktemp -d)"
+cleanup() { rm -rf "$TMPDIR_INSTALL"; }
+trap cleanup EXIT INT TERM
+
+log "downloading ${BASE}.tar.gz"
+curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.gz" "$URL"
+curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.gz.sha256" "$SHA_URL"
+
+log "verifying checksum"
+(cd "$TMPDIR_INSTALL" && sed 's/  .*/  '"${BASE}"'.tar.gz/' "${BASE}.tar.gz.sha256" > check.sum && shasum -a 256 -c check.sum 2>/dev/null || sha256sum -c check.sum)
+
+log "installing to ${INSTALL_DIR}"
+mkdir -p "$INSTALL_DIR"
+tar -xzf "$TMPDIR_INSTALL/${BASE}.tar.gz" -C "$TMPDIR_INSTALL"
+mv "$TMPDIR_INSTALL/${BASE}/spinip" "$INSTALL_DIR/spinip"
+chmod +x "$INSTALL_DIR/spinip"
+
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *) printf 'note: %s is not on your PATH — add it:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR" ;;
+esac
+
+log "installed: $("$INSTALL_DIR/spinip" --version)"
