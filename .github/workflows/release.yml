@@ -31,9 +31,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      # Install Zig straight from the official tarball: third-party setup
+      # actions lag behind Zig's release naming (arch-os since 0.17).
+      - name: Install Zig
+        run: |
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"x86_64-linux\".shasum")"
+          curl -fsSL "${url}" -o /tmp/zig.tar.xz
+          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          zig version
 
       - name: Build
         run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} --summary all
