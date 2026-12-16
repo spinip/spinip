@@ -40,8 +40,12 @@ spinip github.com            # DoH-aggregate candidates, probe, pin the fastest 
 spinip --dry-run github.com  # show the ranking, don't touch /etc/hosts
 spinip --preset cloudflare   # benchmark official Cloudflare CIDRs
 spinip --check               # 0.5s health check of current pins; rescan only if degraded
+spinip --no-cache github.com # rescan even if a fresh (< 1 day) result is cached
 spinip clean                 # remove the spinip block from /etc/hosts
 ```
+
+Scan results are cached under `~/.local/cache/spinip` for one day; the cache is
+per-key JSON that any later run can print instantly.
 
 SpinIP only ever edits between its own markers and never touches the rest of your hosts file:
 
