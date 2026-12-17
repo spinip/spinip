@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 
 const cache = @import("cache.zig");
+const cidr = @import("cidr.zig");
+const prober = @import("prober.zig");
 
 const version = "0.1.0";
 
@@ -114,20 +116,64 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
-            // TODO(M1): probe funnel — L1 TCP, L2 TLS/SNI, L3 HTTP throughput;
-            // on completion, cache.save() the ranking under ~/.local/cache/spinip.
-            try out.print(
-                "spinip {s}: probe engine not implemented yet (Milestone 1) — {d} domain(s), dry-run={}, force={}, check={}, no-cache={}, concurrency={d}\n",
-                .{ version, n_domains, dry_run, force, check, no_cache, concurrency },
-            );
+            if (config != null) {
+                std.debug.print("spinip: --config arrives with Milestone 3; use --preset meanwhile\n", .{});
+                std.process.exit(1);
+            }
+            if (check) {
+                std.debug.print("spinip: --check arrives with Milestone 3\n", .{});
+                std.process.exit(1);
+            }
+
+            const p = preset orelse {
+                std.debug.print(
+                    "spinip: discovering candidates for a bare domain arrives with Milestone 3 (DoH aggregation);\nuse --preset <cloudflare|fastly|cloudfront> meanwhile\n",
+                    .{},
+                );
+                std.process.exit(1);
+            };
+            const preset_def = cidr.findPreset(p) orelse {
+                std.debug.print("spinip: unknown preset '{s}' (cloudflare | fastly | cloudfront)\n", .{p});
+                std.process.exit(2);
+            };
+
+            var seed: [8]u8 = undefined;
+            init.io.random(&seed);
+            var rng = cidr.Rng.seed(seed);
+            const cidrs = try cidr.parseAll(arena, preset_def.cidrs);
+            const ips = try cidr.sample(arena, cidrs, &rng);
+
+            const results = prober.run(init.io, arena, ips, preset_def.host, concurrency, out) catch |err| {
+                std.debug.print("spinip: scan failed: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+
+            try out.print("\n{s} — top {d} edge IPs ({d} candidates probed)\n", .{ p, results.len, ips.len });
+            try out.print("  {s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
+            for (results, 0..) |r, idx| {
+                var ip_buf: [16]u8 = undefined;
+                try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{
+                    idx + 1, cidr.formatIp4(r.ip, &ip_buf), r.tls_ms, r.ttfb_ms, r.throughput_mbps, r.coloSlice(),
+                });
+            }
+
+            if (!no_cache) {
+                saveScan(init, arena, try std.fmt.allocPrint(arena, "preset:{s}", .{p}), results);
+            }
+
+            if (dry_run) {
+                try out.print("\n--dry-run: /etc/hosts untouched (pinning arrives with Milestone 2)\n", .{});
+            } else {
+                std.debug.print("spinip: writing /etc/hosts arrives with Milestone 2; rerun with --dry-run for the ranking\n", .{});
+                std.process.exit(1);
+            }
         },
     }
 }
 
 /// Prints the cached ranking when there is a fresh (< 1 day) hit.
 /// Returns true when the cached result was printed and the run can stop.
-fn cachedRanking(
-    init: std.process.Init,
+fn cachedRanking(    init: std.process.Init,
     arena: std.mem.Allocator,
     out: *Io.Writer,
     domains: []const []const u8,
@@ -159,6 +205,31 @@ fn cachedRanking(
     return true;
 }
 
+fn saveScan(init: std.process.Init, arena: std.mem.Allocator, key: []const u8, results: []const prober.Result) void {
+    const home = init.environ_map.get("HOME") orelse return;
+    var home_dir = Io.Dir.openDirAbsolute(init.io, home, .{}) catch return;
+    defer home_dir.close(init.io);
+
+    const cache_results = arena.alloc(cache.ProbeResult, results.len) catch return;
+    for (results, cache_results) |r, *cr| {
+        const ip_buf = arena.alloc(u8, 16) catch return;
+        cr.* = .{
+            .ip = cidr.formatIp4(r.ip, ip_buf),
+            .tls_ms = r.tls_ms,
+            .ttfb_ms = r.ttfb_ms,
+            .throughput_mbps = r.throughput_mbps,
+            .colo = arena.dupe(u8, r.coloSlice()) catch return,
+        };
+    }
+    cache.save(init.io, arena, home_dir, .{
+        .key = key,
+        .scanned_at = cache.nowSeconds(init.io),
+        .results = cache_results,
+    }) catch |err| {
+        std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
+    };
+}
+
 fn is(arg: []const u8, flag: []const u8) bool {
     return std.mem.eql(u8, arg, flag);
 }
@@ -178,4 +249,6 @@ test "version is semver-shaped" {
 
 test {
     _ = @import("cache.zig");
+    _ = @import("cidr.zig");
+    _ = @import("prober.zig");
 }

@@ -1,0 +1,518 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const net = Io.net;
+const tls = std.crypto.tls;
+const posix = std.posix;
+
+// Probe funnel: L1 TCP reachability prunes dead nodes cheaply, L2 does a real
+// TLS/SNI handshake to measure what users actually wait for, L3 downloads
+// over TLS for throughput. Each stage only sees the previous stage's
+// survivors so slow nodes never reach the expensive stages.
+
+pub const l1_keep = 60;
+pub const l2_keep = 15;
+
+const tcp_connect_timeout_ns: u64 = 800 * std.time.ns_per_ms;
+const tls_connect_timeout_ns: u64 = 3 * std.time.ns_per_s;
+const http_total_ns: u64 = 2 * std.time.ns_per_s;
+
+pub const Result = struct {
+    ip: [4]u8,
+    rtt_ms: f64 = 0,
+    tls_ms: f64 = 0,
+    ttfb_ms: f64 = 0,
+    throughput_mbps: f64 = 0,
+    colo: [16]u8 = @splat(0),
+
+    pub fn coloSlice(r: *const Result) []const u8 {
+        return std.mem.sliceTo(&r.colo, 0);
+    }
+};
+
+// std.Io's POSIX connect is a `@panic("TODO")` when a timeout is set in
+// 0.17.1, so L1 uses the classic non-blocking socket + poll dance instead.
+// On Windows the Io path is used without a timeout (CI still builds).
+fn connectTcp(io: Io, ip: [4]u8, timeout_ns: u64) net.IpAddress.ConnectError!net.Stream {
+    if (comptime builtin.os.tag == .windows) {
+        var addr: net.IpAddress = .{ .ip4 = .{ .bytes = ip, .port = 443 } };
+        return addr.connect(io, .{ .mode = .stream });
+    }
+    const timeout_ms: i32 = @intCast(@min(timeout_ns / std.time.ns_per_ms, std.math.maxInt(i32)));
+    const fd = connectTcpPosix(ip, 443, timeout_ms) catch |err| switch (err) {
+        error.Timeout => return error.Timeout,
+        else => return error.ConnectionRefused,
+    };
+    return .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .{ .bytes = ip, .port = 443 } } } };
+}
+
+const ConnectFastError = error{ Timeout, ConnectionRefused, SystemResources };
+
+// `SOCK.NONBLOCK` on darwin is a Zig-only shim value the kernel rejects in
+// socket(), so the socket is created plain and the real O_NONBLOCK flag —
+// bitcast out of the packed struct std.c.O uses on darwin/linux — is
+// toggled with fcntl instead.
+const o_nonblock: c_int = @bitCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+
+fn connectTcpPosix(ip: [4]u8, port: u16, timeout_ms: i32) ConnectFastError!posix.socket_t {
+    const fd = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, posix.IPPROTO.TCP);
+    if (fd < 0) return error.SystemResources;
+    var failed = true;
+    defer if (failed) {
+        _ = posix.system.close(fd);
+    };
+
+    const flags = std.c.fcntl(fd, posix.F.GETFL, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = std.c.fcntl(fd, posix.F.SETFL, flags | o_nonblock);
+    }
+
+    var sa: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        // The u32 field's memory must equal the octets verbatim, so the
+        // host-endian bitcast of the byte array is the address — not a
+        // big-endian integer read, which would store it reversed.
+        .addr = @bitCast(ip),
+    };
+    // EINPROGRESS or immediate failure both land in poll; poll+getpeername
+    // decide the outcome, so errno parsing is unnecessary here.
+    _ = std.c.connect(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+
+    var fds = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT | posix.POLL.ERR, .revents = 0 }};
+    const ready = posix.poll(&fds, timeout_ms) catch return error.SystemResources;
+    if (ready == 0) return error.Timeout;
+
+    var peer: posix.sockaddr.in = undefined;
+    var peer_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    posix.getpeername(fd, @ptrCast(&peer), &peer_len) catch return error.ConnectionRefused;
+
+    if (flags >= 0) {
+        _ = std.c.fcntl(fd, posix.F.SETFL, flags);
+    }
+    failed = false;
+    return fd;
+}
+
+fn elapsedMs(from: Io.Timestamp, to: Io.Timestamp) f64 {
+    const ns = Io.Timestamp.durationTo(from, to).nanoseconds;
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+// ---------------------------------------------------------------- L1: TCP
+
+const TcpShared = struct {
+    io: Io,
+    ips: []const [4]u8,
+    results: []?f64,
+    next: std.atomic.Value(usize) = .init(0),
+};
+
+fn tcpWorker(shared: *TcpShared) void {
+    while (true) {
+        const i = shared.next.fetchAdd(1, .monotonic);
+        if (i >= shared.ips.len) return;
+        const t0 = Io.Timestamp.now(shared.io, .awake);
+        const stream = connectTcp(shared.io, shared.ips[i], tcp_connect_timeout_ns) catch {
+            shared.results[i] = null;
+            continue;
+        };
+        const t1 = Io.Timestamp.now(shared.io, .awake);
+        stream.close(shared.io);
+        shared.results[i] = elapsedMs(t0, t1);
+    }
+}
+
+pub const L1 = struct { ip: [4]u8, rtt_ms: f64 };
+
+/// Connects every candidate with a bounded thread count, returning the
+/// survivors sorted by TCP RTT, at most `l1_keep`.
+pub fn tcpFunnel(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, concurrency: usize) ![]L1 {
+    const results = try arena.alloc(?f64, ips.len);
+    var shared = TcpShared{ .io = io, .ips = ips, .results = results };
+
+    const n_threads = @max(1, @min(concurrency, ips.len));
+    const threads = try arena.alloc(std.Thread, n_threads);
+    var spawned: usize = 0;
+    for (threads) |*t| {
+        t.* = std.Thread.spawn(.{}, tcpWorker, .{&shared}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) tcpWorker(&shared);
+    for (threads[0..spawned]) |*t| t.join();
+
+    var out: std.ArrayList(L1) = .empty;
+    for (results, ips) |r, ip| {
+        const rtt = r orelse continue;
+        try out.append(arena, .{ .ip = ip, .rtt_ms = rtt });
+    }
+    std.mem.sort(L1, out.items, {}, l1Less);
+    const kept = out.items[0..@min(l1_keep, out.items.len)];
+    const final = try arena.dupe(L1, kept);
+    out.deinit(arena);
+    return final;
+}
+
+fn l1Less(_: void, a: L1, b: L1) bool {
+    return a.rtt_ms < b.rtt_ms;
+}
+
+// ---------------------------------------------------------------- TLS conn
+
+const Conn = struct {
+    stream: net.Stream,
+    net_reader: net.Stream.Reader,
+    net_writer: net.Stream.Writer,
+    client: tls.Client,
+    read_buf: []u8,
+    write_buf: []u8,
+    app_read: []u8,
+    app_write: []u8,
+};
+
+fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !*Conn {
+    const c = try arena.create(Conn);
+    c.read_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
+    c.write_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
+    c.app_read = try arena.alloc(u8, tls.Client.min_buffer_len);
+    c.app_write = try arena.alloc(u8, 4096);
+
+    c.stream = try connectTcp(io, ip, tls_connect_timeout_ns);
+    errdefer c.stream.close(io);
+    c.net_reader = net.Stream.reader(c.stream, io, c.read_buf);
+    c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
+
+    var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    c.client = try tls.Client.init(&c.net_reader.interface, &c.net_writer.interface, .{
+        // .explicit is what makes the ClientHello carry the SNI name; the
+        // probe does not need a trusted chain, so CA verification stays off.
+        .host = .{ .explicit = host },
+        .ca = .no_verification,
+        .write_buffer = c.app_write,
+        .read_buffer = c.app_read,
+        .entropy = &entropy,
+        .realtime_now = Io.Timestamp.now(io, .real),
+    });
+    return c;
+}
+
+// ---------------------------------------------------------------- L2: TLS
+
+const TlsShared = struct {
+    io: Io,
+    ips: []const [4]u8,
+    results: []?f64,
+    host: []const u8,
+    next: std.atomic.Value(usize) = .init(0),
+};
+
+fn tlsWorker(shared: *TlsShared) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    while (true) {
+        const i = shared.next.fetchAdd(1, .monotonic);
+        if (i >= shared.ips.len) return;
+        _ = arena_state.reset(.retain_capacity);
+
+        const t0 = Io.Timestamp.now(shared.io, .awake);
+        const c = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch {
+            shared.results[i] = null;
+            continue;
+        };
+        const t1 = Io.Timestamp.now(shared.io, .awake);
+        c.stream.close(shared.io);
+        shared.results[i] = elapsedMs(t0, t1);
+    }
+}
+
+pub const L2 = struct { ip: [4]u8, tls_ms: f64 };
+
+pub fn tlsFunnel(io: Io, arena: std.mem.Allocator, survivors: []const L1, host: []const u8, concurrency: usize) ![]L2 {
+    const ips = try arena.alloc([4]u8, survivors.len);
+    const results = try arena.alloc(?f64, survivors.len);
+    for (survivors, ips) |s, *ip| ip.* = s.ip;
+
+    var shared = TlsShared{ .io = io, .ips = ips, .results = results, .host = host };
+    const n_threads = @max(1, @min(@min(concurrency, 64), ips.len));
+    const threads = try arena.alloc(std.Thread, n_threads);
+    var spawned: usize = 0;
+    for (threads) |*t| {
+        t.* = std.Thread.spawn(.{}, tlsWorker, .{&shared}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) tlsWorker(&shared);
+    for (threads[0..spawned]) |*t| t.join();
+
+    var out: std.ArrayList(L2) = .empty;
+    for (results, ips) |r, ip| {
+        const ms = r orelse continue;
+        try out.append(arena, .{ .ip = ip, .tls_ms = ms });
+    }
+    std.mem.sort(L2, out.items, {}, l2Less);
+    const kept = out.items[0..@min(l2_keep, out.items.len)];
+    const final = try arena.dupe(L2, kept);
+    out.deinit(arena);
+    return final;
+}
+
+fn l2Less(_: void, a: L2, b: L2) bool {
+    return a.tls_ms < b.tls_ms;
+}
+
+// ------------------------------------------------- L3: HTTP throughput
+
+/// Io.Reader over the raw socket that fails the read once `deadline` passes,
+/// so a stalling server cannot hang the scan. The TLS client sits on top of
+/// this and treats the failure as end-of-stream; throughput is computed from
+/// whatever arrived before it.
+const DeadlineReader = struct {
+    io: Io,
+    handle: net.Socket.Handle,
+    deadline: Io.Timeout,
+    interface: Io.Reader,
+
+    fn init(io: Io, handle: net.Socket.Handle, deadline: Io.Timeout, buffer: []u8) DeadlineReader {
+        return .{
+            .io = io,
+            .handle = handle,
+            .deadline = deadline,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const self: *DeadlineReader = @alignCast(@fieldParentPtr("interface", io_r));
+        // `fillUnbuffered` passes an empty first buffer to ask the vtable to
+        // fill the Reader's own buffer instead; writableVector handles both
+        // that and the direct-stream case. Mirrors net.Stream.Reader.readVec.
+        var iovecs: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
+        const dest = iovecs[0..dest_n];
+        const op = self.io.operateTimeout(
+            .{ .net_read = .{ .socket_handle = self.handle, .data = dest } },
+            self.deadline,
+        ) catch return error.ReadFailed;
+        const rr = op.net_read catch return error.ReadFailed;
+        if (rr.data_len == 0) return error.EndOfStream;
+        if (rr.data_len > data_size) {
+            io_r.end += rr.data_len - data_size;
+            return data_size;
+        }
+        return rr.data_len;
+    }
+};
+
+const HttpShared = struct {
+    io: Io,
+    host: []const u8,
+    inputs: []const L2,
+    results: []Result,
+    next: std.atomic.Value(usize) = .init(0),
+};
+
+fn httpWorker(shared: *HttpShared) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    while (true) {
+        const i = shared.next.fetchAdd(1, .monotonic);
+        if (i >= shared.inputs.len) return;
+        _ = arena_state.reset(.retain_capacity);
+
+        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host) catch |err| blk: {
+            std.debug.print("spinip: L3 probe failed for one candidate: {s}\n", .{@errorName(err)});
+            break :blk failedResult(shared.inputs[i].ip);
+        };
+    }
+}
+
+fn failedResult(ip: [4]u8) Result {
+    return .{ .ip = ip, .throughput_mbps = 0 };
+}
+
+fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result {
+    const c = try arena.create(Conn);
+    c.read_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
+    c.write_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
+    c.app_read = try arena.alloc(u8, tls.Client.min_buffer_len);
+    c.app_write = try arena.alloc(u8, 4096);
+
+    c.stream = try connectTcp(io, in.ip, tls_connect_timeout_ns);
+    c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
+
+    // Reads go through the deadline reader so a stalled body cannot hang.
+    var deadline_reader = DeadlineReader.init(
+        io,
+        c.stream.socket.handle,
+        .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(http_total_ns) }), .clock = .awake } },
+        c.read_buf,
+    );
+
+    var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+    c.client = try tls.Client.init(&deadline_reader.interface, &c.net_writer.interface, .{
+        .host = .{ .explicit = host },
+        .ca = .no_verification,
+        .write_buffer = c.app_write,
+        .read_buffer = c.app_read,
+        .entropy = &entropy,
+        .realtime_now = Io.Timestamp.now(io, .real),
+    });
+
+    const t_req = Io.Timestamp.now(io, .awake);
+
+    var req_buf: [512]u8 = undefined;
+    const req = try std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{host});
+    c.client.writer.writeAll(req) catch return error.WriteFailed;
+    // Flushing the TLS writer only lands encrypted records in the stream
+    // writer's buffer; the stream writer must be flushed too or the request
+    // never reaches the socket (std.http.Connection.flush does both).
+    c.client.writer.flush() catch return error.WriteFailed;
+    c.net_writer.interface.flush() catch return error.WriteFailed;
+
+    var headers: std.ArrayList(u8) = .empty;
+    var first_byte_at: ?Io.Timestamp = null;
+    while (headers.items.len < 16 * 1024) {
+        const line = c.client.reader.takeSentinel('\n') catch break;
+        if (first_byte_at == null) first_byte_at = Io.Timestamp.now(io, .awake);
+        if (std.mem.trim(u8, line, " \t\r\n").len == 0) break; // end of headers
+        try headers.appendSlice(arena, std.mem.trim(u8, line, " \t\r\n"));
+        try headers.append(arena, '\n');
+    }
+
+    var body_buf: [64 * 1024]u8 = undefined;
+    var body_bytes: u64 = 0;
+    while (true) {
+        const n = c.client.reader.readSliceShort(&body_buf) catch break;
+        if (n == 0) break;
+        body_bytes += n;
+    }
+    const t_end = Io.Timestamp.now(io, .awake);
+    c.stream.close(io);
+
+    var res = Result{ .ip = in.ip, .tls_ms = in.tls_ms };
+    if (first_byte_at) |fb| {
+        res.ttfb_ms = elapsedMs(t_req, fb);
+    }
+    const elapsed_s = elapsedMs(t_req, t_end) / 1000.0;
+    if (elapsed_s > 0.001 and body_bytes > 0) {
+        res.throughput_mbps = (@as(f64, @floatFromInt(body_bytes)) * 8.0 / 1_000_000.0) / elapsed_s;
+    }
+    parseColo(headers.items, &res.colo);
+    return res;
+}
+
+fn parseColo(headers: []const u8, out: *[16]u8) void {
+    // cf-ray: 9f8e7d6c5b4LAX — colo after the last '-'
+    if (headerValue(headers, "cf-ray:")) |v| {
+        if (std.mem.lastIndexOfScalar(u8, v, '-')) |dash| {
+            copyColo(out, v[dash + 1 ..]);
+            return;
+        }
+    }
+    // x-served-by: cache-hkg5521-HKG (Fastly)
+    if (headerValue(headers, "x-served-by:")) |v| {
+        if (std.mem.lastIndexOfScalar(u8, v, '-')) |dash| {
+            copyColo(out, v[dash + 1 ..]);
+            return;
+        }
+    }
+    // x-amz-cf-pop: SIN52-P16 (CloudFront)
+    if (headerValue(headers, "x-amz-cf-pop:")) |v| {
+        if (std.mem.indexOfScalar(u8, v, '-')) |dash| {
+            copyColo(out, v[0..dash]);
+            return;
+        }
+    }
+}
+
+fn headerValue(headers: []const u8, name: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, headers, '\n');
+    while (it.next()) |line| {
+        if (line.len < name.len) continue;
+        if (std.ascii.eqlIgnoreCase(line[0..name.len], name)) {
+            return std.mem.trim(u8, line[name.len..], " \t");
+        }
+    }
+    return null;
+}
+
+fn copyColo(out: *[16]u8, v: []const u8) void {
+    const n = @min(v.len, out.len - 1);
+    for (v[0..n], out[0..n]) |ch, *o| o.* = ch;
+    out[n] = 0;
+}
+
+/// Full funnel: candidates in, ranked results out (best first).
+pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u8, concurrency: usize, progress: *Io.Writer) ![]Result {
+    try progress.print("L1 TCP: probing {d} candidates (800 ms timeout)...\n", .{ips.len});
+    const l1 = try tcpFunnel(io, arena, ips, concurrency);
+    if (l1.len == 0) return error.NoReachableCandidates;
+    try progress.print("L1 TCP: {d} alive, keeping top {d}\n", .{ l1.len, l1.len });
+
+    try progress.print("L2 TLS: handshaking top {d} with SNI {s}...\n", .{ l1.len, host });
+    const l2 = try tlsFunnel(io, arena, l1, host, concurrency);
+    if (l2.len == 0) return error.NoTlsCandidates;
+    try progress.print("L2 TLS: {d} handshaked, keeping top {d}\n", .{ l2.len, l2.len });
+
+    try progress.print("L3 HTTP: downloading 2 s over TLS from top {d}...\n", .{l2.len});
+    const results = try arena.alloc(Result, l2.len);
+    var shared = HttpShared{ .io = io, .host = host, .inputs = l2, .results = results };
+    const n_threads = @max(1, @min(@min(concurrency, 16), l2.len));
+    const threads = try arena.alloc(std.Thread, n_threads);
+    var spawned: usize = 0;
+    for (threads) |*t| {
+        t.* = std.Thread.spawn(.{}, httpWorker, .{&shared}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) httpWorker(&shared);
+    for (threads[0..spawned]) |*t| t.join();
+
+    std.mem.sort(Result, results, {}, resultLess);
+    return results;
+}
+
+fn resultLess(_: void, a: Result, b: Result) bool {
+    if (a.throughput_mbps != b.throughput_mbps) return a.throughput_mbps > b.throughput_mbps;
+    return a.tls_ms < b.tls_ms;
+}
+
+test "colo parsing" {
+    var colo: [16]u8 = @splat(0);
+    parseColo("cf-ray: 9f8e7d6c5b4a-SJC\nserver: cloudflare\n", &colo);
+    try std.testing.expectEqualStrings("SJC", std.mem.sliceTo(&colo, 0));
+
+    var colo2: [16]u8 = @splat(0);
+    parseColo("x-served-by: cache-hkg5521-HKG\n", &colo2);
+    try std.testing.expectEqualStrings("HKG", std.mem.sliceTo(&colo2, 0));
+
+    var colo3: [16]u8 = @splat(0);
+    parseColo("x-amz-cf-pop: SIN52-P16\n", &colo3);
+    try std.testing.expectEqualStrings("SIN52", std.mem.sliceTo(&colo3, 0));
+
+    var colo4: [16]u8 = @splat(0);
+    parseColo("server: nginx\n", &colo4);
+    try std.testing.expectEqualStrings("", std.mem.sliceTo(&colo4, 0));
+}
+
+test "headerValue is case-insensitive" {
+    const h = "CF-RAY: abc-LAX\n";
+    try std.testing.expectEqualStrings("abc-LAX", headerValue(h, "cf-ray:").?);
+}

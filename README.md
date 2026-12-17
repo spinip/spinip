@@ -36,13 +36,17 @@ Until `v0.1.0` is tagged, build from source — see below.
 ## Usage
 
 ```sh
-spinip github.com            # DoH-aggregate candidates, probe, pin the fastest IPs
-spinip --dry-run github.com  # show the ranking, don't touch /etc/hosts
-spinip --preset cloudflare   # benchmark official Cloudflare CIDRs
-spinip --check               # 0.5s health check of current pins; rescan only if degraded
-spinip --no-cache github.com # rescan even if a fresh (< 1 day) result is cached
-spinip clean                 # remove the spinip block from /etc/hosts
+spinip --preset cloudflare   # benchmark official Cloudflare CIDRs (works today)
+spinip --dry-run --preset fastly   # show the ranking, don't touch /etc/hosts
+spinip github.com            # DoH-aggregate candidates, probe, pin the fastest IPs (M3)
+spinip --check               # 0.5s health check of current pins; rescan only if degraded (M3)
+spinip --no-cache --preset cloudfront  # rescan even if a fresh (< 1 day) result is cached
+spinip clean                 # remove the spinip block from /etc/hosts (M2)
 ```
+
+A scan probes ~2000 candidates (one IP per /24, capped) and prints the top 15
+edge IPs ranked by throughput, with TLS latency, TTFB and the datacenter
+(colo) each IP landed in. Writing `/etc/hosts` arrives with Milestone 2.
 
 Scan results are cached under `~/.local/cache/spinip` for one day; the cache is
 per-key JSON that any later run can print instantly.
@@ -87,9 +91,9 @@ Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all si
 
 ## Roadmap
 
-- [ ] M1 — probe funnel: `spinip --dry-run` prints a real ranking
+- [x] M1 — probe funnel: `spinip --dry-run --preset <name>` prints a real ranking
 - [ ] M2 — atomic, idempotent hosts refresh + `clean` + DNS cache flush
-- [ ] M3 — fast health check, DoH aggregation, presets
+- [ ] M3 — fast health check, DoH aggregation for bare domains, `--config`
 - [ ] M4 — v0.1.0 release
 
 ## License
