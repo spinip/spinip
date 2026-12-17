@@ -36,17 +36,24 @@ Until `v0.1.0` is tagged, build from source — see below.
 ## Usage
 
 ```sh
-spinip --preset cloudflare   # benchmark official Cloudflare CIDRs (works today)
-spinip --dry-run --preset fastly   # show the ranking, don't touch /etc/hosts
-spinip github.com            # DoH-aggregate candidates, probe, pin the fastest IPs (M3)
-spinip --check               # 0.5s health check of current pins; rescan only if degraded (M3)
-spinip --no-cache --preset cloudfront  # rescan even if a fresh (< 1 day) result is cached
-spinip clean                 # remove the spinip block from /etc/hosts (M2)
+spinip                       # scan all built-in presets: cloudflare, fastly, cloudfront
+spinip --preset cloudflare   # scan one provider
+spinip --force               # rescan everything now, ignoring the cache
+spinip github.com            # probe a domain's own IPs (Milestone 3)
+spinip --check               # 0.5s health check of current pins (Milestone 3)
+spinip clean                 # remove the spinip block from /etc/hosts (Milestone 2)
 ```
 
-A scan probes ~2000 candidates (one IP per /24, capped) and prints the top 15
-edge IPs ranked by throughput, with TLS latency, TTFB and the datacenter
-(colo) each IP landed in. Writing `/etc/hosts` arrives with Milestone 2.
+Runs are incremental and ordered: presets are visited in table order, fresh
+(< 1 day) rankings come straight from the cache, and once everything is
+cached each run rescans only the single **oldest** preset — a daily cron
+rotates through providers instead of redoing the ~4400-candidate sweep.
+The first run (or `--force`) scans everything.
+
+Each scan probes one IP per /24 (capped at 2000 per provider) and prints
+the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
+datacenter (colo) each IP landed in. Writing `/etc/hosts` arrives with
+Milestone 2.
 
 Scan results are cached under `~/.local/cache/spinip` for one day; the cache is
 per-key JSON that any later run can print instantly.

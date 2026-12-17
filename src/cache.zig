@@ -67,14 +67,20 @@ pub fn save(io: Io, gpa: std.mem.Allocator, base_dir: Io.Dir, entry: Entry) !voi
 /// Returns the cached entry when it exists, parses, and is within TTL.
 /// Any read or parse failure is a cache miss.
 pub fn load(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, key: []const u8) !?Entry {
+    const entry = (try loadAny(io, arena, base_dir, key)) orelse return null;
+    if (!isValid(entry, nowSeconds(io))) return null;
+    return entry;
+}
+
+/// Same as `load` but ignores TTL, so callers can show aged rankings and
+/// decide themselves what to refresh.
+pub fn loadAny(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, key: []const u8) !?Entry {
     const filename = try keyToFilename(arena, key);
     const sub_path = try cachePath(arena, filename);
 
     const data = base_dir.readFileAlloc(io, sub_path, arena, .limited(4 << 20)) catch return null;
 
-    const entry = std.json.parseFromSliceLeaky(Entry, arena, data, .{}) catch return null;
-    if (!isValid(entry, nowSeconds(io))) return null;
-    return entry;
+    return std.json.parseFromSliceLeaky(Entry, arena, data, .{}) catch null;
 }
 
 pub fn ageString(allocator: std.mem.Allocator, entry: Entry, now_secs: i64) ![]u8 {
@@ -155,8 +161,10 @@ test "save and load roundtrip through the filesystem" {
     try std.testing.expectEqualStrings(original.results[0].ip, loaded.results[0].ip);
     try std.testing.expectEqual(original.results[0].tls_ms, loaded.results[0].tls_ms);
 
-    // A stale entry must read back as a miss.
+    // A stale entry must read back as a miss, but loadAny still returns it.
     const stale = Entry{ .key = "github.com", .scanned_at = nowSeconds(io) - ttl_seconds - 1, .results = &.{} };
     try save(io, arena, tmp.dir, stale);
     try std.testing.expect((try load(io, arena, tmp.dir, "github.com")) == null);
+    const aged = (try loadAny(io, arena, tmp.dir, "github.com")) orelse return error.Miss;
+    try std.testing.expectEqual(stale.scanned_at, aged.scanned_at);
 }
