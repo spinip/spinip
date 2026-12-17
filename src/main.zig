@@ -27,10 +27,11 @@ const usage =
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
     \\
-    \\Runs are incremental: rankings under one day old come straight from the
-    \\cache, and when everything is cached each run rescans only the single
-    \\oldest preset, so a daily run rotates through providers instead of
-    \\redoing the full sweep. The first run (or --force) scans everything.
+    \\Runs are incremental: the cached best IP is re-verified with a single
+    \\handshake; while it stays healthy nothing is rescanned. If it degraded,
+    \\the previously ranked IPs are retried in order and the first healthy
+    \\one is promoted — only when none of them answer is the full sweep
+    \\redone. The first run (or --force) scans everything.
     \\
     \\spinip is intended for lawful network connectivity testing, operations
     \\monitoring, and evaluation of self-hosted multi-node links only.
@@ -146,49 +147,28 @@ pub fn main(init: std.process.Init) !void {
             const use_cache = !no_cache and home_dir != null;
             const now = cache.nowSeconds(init.io);
 
-            // A preset with no cached entry is always scanned (the first run
-            // generates everything); a stale one is refreshed at most one per
-            // run, oldest first, so daily runs rotate through providers in
-            // order instead of redoing the full sweep. --force rescans all.
-            const State = struct {
-                def: *const cidr.Preset,
-                entry: ?cache.Entry,
-                rescan: bool,
-            };
-            var states = try arena.alloc(State, targets.len);
-            for (targets, 0..) |def, idx| {
-                var e: ?cache.Entry = null;
+            // Per preset, in table order: a cached ranking is verified, not
+            // trusted — one handshake against the cached best decides
+            // between instant replay, a walk over the known-good IPs, or a
+            // full rescan. --force skips the cache entirely.
+            for (targets) |def| {
+                var entry: ?cache.Entry = null;
                 if (use_cache and !force) {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
-                    e = cache.loadAny(init.io, arena, home_dir.?, key) catch null;
+                    entry = cache.loadAny(init.io, arena, home_dir.?, key) catch null;
                 }
-                states[idx] = .{ .def = def, .entry = e, .rescan = e == null };
-            }
-            if (force) {
-                for (states) |*s| s.rescan = true;
-            } else {
-                var oldest: ?usize = null;
-                for (states, 0..) |*s, idx| {
-                    const e = s.entry orelse continue;
-                    if (cache.isValid(e, now)) continue;
-                    if (oldest == null or e.scanned_at < states[oldest.?].entry.?.scanned_at) oldest = idx;
+                if (entry) |e| {
+                    if (try revalidatePreset(init, arena, home_dir.?, def, e, out)) continue;
                 }
-                if (oldest) |o| states[o].rescan = true;
-            }
-
-            for (states) |*s| {
-                if (s.rescan) {
-                    if (scanPreset(init, arena, s.def, concurrency, out)) |scan| {
-                        const key = try std.fmt.allocPrint(arena, "preset:{s}", .{s.def.name});
-                        if (!no_cache) saveScan(init, arena, key, scan.results);
-                        try printRanking(out, s.def.name, scan.probed, scan.results);
-                        continue;
-                    } else |err| {
-                        std.debug.print("spinip: scan of {s} failed: {s}\n", .{ s.def.name, @errorName(err) });
-                        // Fall back to any cached ranking below.
-                    }
+                if (scanPreset(init, arena, def, concurrency, out)) |scan| {
+                    const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
+                    if (!no_cache) saveScan(init, arena, key, scan.results);
+                    try printRanking(out, def.name, scan.probed, scan.results);
+                } else |err| {
+                    std.debug.print("spinip: scan of {s} failed: {s}\n", .{ def.name, @errorName(err) });
+                    // Fall back to any cached ranking below.
+                    if (entry) |e| try printCached(arena, out, e, now);
                 }
-                if (s.entry) |e| try printCached(arena, out, e, now);
             }
 
             if (dry_run) {
@@ -231,6 +211,63 @@ fn printCached(arena: std.mem.Allocator, out: *Io.Writer, entry: cache.Entry, no
             r.ip, r.tls_ms, r.throughput_mbps, r.colo,
         });
     }
+}
+
+/// Health-check path for a cached ranking: verify the cached best with a
+/// single handshake; if it degraded, walk the previously ranked IPs in
+/// order and stop at the first one still within the baseline's tolerance.
+/// Returns true when the cache answer suffices (replay or repair); false
+/// when the caller must run the full sweep.
+fn revalidatePreset(
+    init: std.process.Init,
+    arena: std.mem.Allocator,
+    home_dir: Io.Dir,
+    def: *const cidr.Preset,
+    entry: cache.Entry,
+    out: *Io.Writer,
+) !bool {
+    if (entry.results.len == 0) return false;
+    const baseline = entry.results[0].tls_ms;
+    if (!(baseline > 0)) return false;
+    const limit = baseline * prober.degrade_tolerance;
+
+    const best = entry.results[0];
+    if (prober.verifyProbe(init.io, arena, parseIp4(best.ip) orelse return false, def.host)) |ms| {
+        if (ms <= limit) {
+            try out.print("[ok] {s}: best {s} still healthy ({d:.0} ms vs {d:.0} ms baseline) — nothing rescanned\n", .{ def.name, best.ip, ms, baseline });
+            try printCached(arena, out, entry, cache.nowSeconds(init.io));
+            return true;
+        }
+    }
+
+    for (entry.results[1..], 1..) |r, rank| {
+        const ip = parseIp4(r.ip) orelse continue;
+        const ms = prober.verifyProbe(init.io, arena, ip, def.host) orelse continue;
+        if (ms > limit) continue;
+        // Promote the recovered IP to the front; the rest keep their order,
+        // so the next degraded walk retries known-good IPs first.
+        const results = try arena.alloc(cache.ProbeResult, entry.results.len);
+        results[0] = .{ .ip = r.ip, .tls_ms = ms, .ttfb_ms = r.ttfb_ms, .throughput_mbps = r.throughput_mbps, .colo = r.colo };
+        var w: usize = 1;
+        for (entry.results, 0..) |old, idx| {
+            if (idx == rank) continue;
+            results[w] = old;
+            w += 1;
+        }
+        const refreshed = cache.Entry{ .key = entry.key, .scanned_at = cache.nowSeconds(init.io), .results = results };
+        cache.save(init.io, arena, home_dir, refreshed) catch |err| {
+            std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
+        };
+        try out.print("[revalidate] {s}: best {s} degraded; recovered with {s} ({d:.0} ms) — ranking updated\n", .{ def.name, best.ip, r.ip, ms });
+        try printCached(arena, out, refreshed, cache.nowSeconds(init.io));
+        return true;
+    }
+    return false;
+}
+
+fn parseIp4(text: []const u8) ?[4]u8 {
+    const addr = std.Io.net.Ip4Address.parse(text, 0) catch return null;
+    return addr.bytes;
 }
 
 fn saveScan(init: std.process.Init, arena: std.mem.Allocator, key: []const u8, results: []const prober.Result) void {

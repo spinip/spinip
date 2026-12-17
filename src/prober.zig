@@ -166,8 +166,8 @@ fn l1Less(_: void, a: L1, b: L1) bool {
 
 const Conn = struct {
     stream: net.Stream,
-    net_reader: net.Stream.Reader,
     net_writer: net.Stream.Writer,
+    deadline_reader: DeadlineReader,
     client: tls.Client,
     read_buf: []u8,
     write_buf: []u8,
@@ -175,21 +175,31 @@ const Conn = struct {
     app_write: []u8,
 };
 
-fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !*Conn {
+const Handshook = struct { conn: *Conn, tls_ms: f64 };
+
+fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Handshook {
     const c = try arena.create(Conn);
     c.read_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
     c.write_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
     c.app_read = try arena.alloc(u8, tls.Client.min_buffer_len);
     c.app_write = try arena.alloc(u8, 4096);
 
+    const t0 = Io.Timestamp.now(io, .awake);
     c.stream = try connectTcp(io, ip, tls_connect_timeout_ns);
     errdefer c.stream.close(io);
-    c.net_reader = net.Stream.reader(c.stream, io, c.read_buf);
     c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
+    // Handshake reads get a deadline too, so a server that accepts the TCP
+    // connect but stalls the handshake cannot hang the caller.
+    c.deadline_reader = DeadlineReader.init(
+        io,
+        c.stream.socket.handle,
+        .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(tls_connect_timeout_ns) }), .clock = .awake } },
+        c.read_buf,
+    );
 
     var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
     io.random(&entropy);
-    c.client = try tls.Client.init(&c.net_reader.interface, &c.net_writer.interface, .{
+    c.client = try tls.Client.init(&c.deadline_reader.interface, &c.net_writer.interface, .{
         // .explicit is what makes the ClientHello carry the SNI name; the
         // probe does not need a trusted chain, so CA verification stays off.
         .host = .{ .explicit = host },
@@ -199,8 +209,21 @@ fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !*C
         .entropy = &entropy,
         .realtime_now = Io.Timestamp.now(io, .real),
     });
-    return c;
+    return .{ .conn = c, .tls_ms = elapsedMs(t0, Io.Timestamp.now(io, .awake)) };
 }
+
+/// One connect + handshake with funnel deadlines, for the health-check
+/// path. Returns null when the IP no longer answers in time.
+pub fn verifyProbe(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) ?f64 {
+    const hs = tlsConnect(io, arena, ip, host) catch return null;
+    hs.conn.stream.close(io);
+    return hs.tls_ms;
+}
+
+/// A re-tested IP still counts as "matching the cached best" while its
+/// handshake stays within this factor of the baseline (single handshakes
+/// jitter by tens of percent).
+pub const degrade_tolerance: f64 = 1.5;
 
 // ---------------------------------------------------------------- L2: TLS
 
@@ -222,14 +245,12 @@ fn tlsWorker(shared: *TlsShared) void {
         if (i >= shared.ips.len) return;
         _ = arena_state.reset(.retain_capacity);
 
-        const t0 = Io.Timestamp.now(shared.io, .awake);
-        const c = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch {
+        const hs = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch {
             shared.results[i] = null;
             continue;
         };
-        const t1 = Io.Timestamp.now(shared.io, .awake);
-        c.stream.close(shared.io);
-        shared.results[i] = elapsedMs(t0, t1);
+        hs.conn.stream.close(shared.io);
+        shared.results[i] = hs.tls_ms;
     }
 }
 
@@ -353,36 +374,11 @@ fn failedResult(ip: [4]u8) Result {
 }
 
 fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result {
-    const c = try arena.create(Conn);
-    c.read_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
-    c.write_buf = try arena.alloc(u8, tls.Client.min_buffer_len);
-    c.app_read = try arena.alloc(u8, tls.Client.min_buffer_len);
-    c.app_write = try arena.alloc(u8, 4096);
-
-    c.stream = try connectTcp(io, in.ip, tls_connect_timeout_ns);
-    c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
-
-    // Reads go through the deadline reader so a stalled body cannot hang.
-    // The initial deadline only guards the handshake; it is re-armed to the
-    // download window once the request is out, so slow handshakes on
-    // high-RTT links cannot starve the throughput measurement.
-    var deadline_reader = DeadlineReader.init(
-        io,
-        c.stream.socket.handle,
-        .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(tls_connect_timeout_ns) }), .clock = .awake } },
-        c.read_buf,
-    );
-
-    var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
-    io.random(&entropy);
-    c.client = try tls.Client.init(&deadline_reader.interface, &c.net_writer.interface, .{
-        .host = .{ .explicit = host },
-        .ca = .no_verification,
-        .write_buffer = c.app_write,
-        .read_buffer = c.app_read,
-        .entropy = &entropy,
-        .realtime_now = Io.Timestamp.now(io, .real),
-    });
+    // tlsConnect guards the handshake with its own deadline; once the
+    // request is out the reader's deadline is re-armed to the download
+    // window, so slow handshakes on high-RTT links cannot starve the
+    // throughput measurement.
+    const c = (try tlsConnect(io, arena, in.ip, host)).conn;
 
     const t_req = Io.Timestamp.now(io, .awake);
 
@@ -394,7 +390,7 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     // never reaches the socket (std.http.Connection.flush does both).
     c.client.writer.flush() catch return error.WriteFailed;
     c.net_writer.interface.flush() catch return error.WriteFailed;
-    deadline_reader.deadline = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(http_total_ns) }), .clock = .awake } };
+    c.deadline_reader.deadline = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(http_total_ns) }), .clock = .awake } };
 
     var headers: std.ArrayList(u8) = .empty;
     var first_byte_at: ?Io.Timestamp = null;

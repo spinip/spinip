@@ -44,11 +44,12 @@ spinip --check               # 0.5s health check of current pins (Milestone 3)
 spinip clean                 # remove the spinip block from /etc/hosts (Milestone 2)
 ```
 
-Runs are incremental and ordered: presets are visited in table order, fresh
-(< 1 day) rankings come straight from the cache, and once everything is
-cached each run rescans only the single **oldest** preset — a daily cron
-rotates through providers instead of redoing the ~4400-candidate sweep.
-The first run (or `--force`) scans everything.
+Runs are incremental: for each provider in table order, the cached best IP
+is re-verified with a single handshake — while it stays healthy nothing is
+rescanned. If it degraded, the previously ranked IPs are retried in order
+and the first healthy one is promoted; only when none of the known-good IPs
+answers does spinip redo the full ~4400-candidate sweep. The first run (or
+`--force`) scans everything.
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
 the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
