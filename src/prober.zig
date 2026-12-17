@@ -83,9 +83,14 @@ fn connectTcpPosix(ip: [4]u8, port: u16, timeout_ms: i32) ConnectFastError!posix
     const ready = posix.poll(&fds, timeout_ms) catch return error.SystemResources;
     if (ready == 0) return error.Timeout;
 
-    var peer: posix.sockaddr.in = undefined;
-    var peer_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-    posix.getpeername(fd, @ptrCast(&peer), &peer_len) catch return error.ConnectionRefused;
+    // A refused peer wakes poll via POLLERR, and getpeername on that socket
+    // returns EINVAL on darwin — which std maps to `unreachable`. The
+    // canonical SO_ERROR check decides the outcome without that trap.
+    var so_err: c_int = 0;
+    var so_len: posix.socklen_t = @sizeOf(c_int);
+    if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0 or so_err != 0) {
+        return error.ConnectionRefused;
+    }
 
     if (flags >= 0) {
         _ = std.c.fcntl(fd, posix.F.SETFL, flags);
@@ -358,10 +363,13 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
 
     // Reads go through the deadline reader so a stalled body cannot hang.
+    // The initial deadline only guards the handshake; it is re-armed to the
+    // download window once the request is out, so slow handshakes on
+    // high-RTT links cannot starve the throughput measurement.
     var deadline_reader = DeadlineReader.init(
         io,
         c.stream.socket.handle,
-        .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(http_total_ns) }), .clock = .awake } },
+        .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(tls_connect_timeout_ns) }), .clock = .awake } },
         c.read_buf,
     );
 
@@ -386,6 +394,7 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     // never reaches the socket (std.http.Connection.flush does both).
     c.client.writer.flush() catch return error.WriteFailed;
     c.net_writer.interface.flush() catch return error.WriteFailed;
+    deadline_reader.deadline = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(http_total_ns) }), .clock = .awake } };
 
     var headers: std.ArrayList(u8) = .empty;
     var first_byte_at: ?Io.Timestamp = null;
@@ -410,10 +419,12 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     var res = Result{ .ip = in.ip, .tls_ms = in.tls_ms };
     if (first_byte_at) |fb| {
         res.ttfb_ms = elapsedMs(t_req, fb);
-    }
-    const elapsed_s = elapsedMs(t_req, t_end) / 1000.0;
-    if (elapsed_s > 0.001 and body_bytes > 0) {
-        res.throughput_mbps = (@as(f64, @floatFromInt(body_bytes)) * 8.0 / 1_000_000.0) / elapsed_s;
+        // Throughput is measured over the download itself (first byte to
+        // end), not from request start, so TTFB wait does not dilute it.
+        const dl_s = elapsedMs(fb, t_end) / 1000.0;
+        if (dl_s > 0.001 and body_bytes > 0) {
+            res.throughput_mbps = (@as(f64, @floatFromInt(body_bytes)) * 8.0 / 1_000_000.0) / dl_s;
+        }
     }
     parseColo(headers.items, &res.colo);
     return res;
@@ -485,8 +496,16 @@ pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u
     if (spawned == 0) httpWorker(&shared);
     for (threads[0..spawned]) |*t| t.join();
 
-    std.mem.sort(Result, results, {}, resultLess);
-    return results;
+    // L3 failures are dropped, not zeroed into the ranking — a `0 ms TLS`
+    // entry sorting ahead of real results reads like a recommendation.
+    var ranked: std.ArrayList(Result) = .empty;
+    for (results) |r| {
+        if (r.tls_ms == 0 and r.ttfb_ms == 0 and r.throughput_mbps == 0) continue;
+        try ranked.append(arena, r);
+    }
+    if (ranked.items.len == 0) return error.NoHttpCandidates;
+    std.mem.sort(Result, ranked.items, {}, resultLess);
+    return ranked.toOwnedSlice(arena);
 }
 
 fn resultLess(_: void, a: Result, b: Result) bool {
