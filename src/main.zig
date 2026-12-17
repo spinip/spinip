@@ -11,7 +11,7 @@ const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
     \\
     \\Usage:
-    \\  spinip                       scan all built-in presets (cloudflare, fastly, cloudfront)
+    \\  spinip                       scan all built-in presets (cloudflare, fastly, cloudfront, bunny)
     \\  spinip --preset <name>       scan one provider
     \\  spinip [options] <domain>... probe a domain's own IPs (Milestone 3)
     \\  spinip clean                 remove the spinip block from /etc/hosts
@@ -23,7 +23,7 @@ const usage =
     \\      --force                    rescan every target now, ignoring the cache
     \\      --check                    health-check current pins only (0.5 s)
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
-    \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront
+    \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
     \\
@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !void {
 
             const targets: []const *const cidr.Preset = if (preset) |p| blk: {
                 const def = cidr.findPreset(p) orelse {
-                    std.debug.print("spinip: unknown preset '{s}' (cloudflare | fastly | cloudfront)\n", .{p});
+                    std.debug.print("spinip: unknown preset '{s}' (cloudflare | fastly | cloudfront | bunny)\n", .{p});
                     std.process.exit(2);
                 };
                 const one = try arena.alloc(*const cidr.Preset, 1);
@@ -127,7 +127,7 @@ pub fn main(init: std.process.Init) !void {
                 break :blk one;
             } else if (n_domains > 0) {
                 std.debug.print(
-                    "spinip: discovering candidates for a bare domain arrives with Milestone 3 (DoH aggregation);\nuse --preset <cloudflare|fastly|cloudfront> meanwhile\n",
+                    "spinip: discovering candidates for a bare domain arrives with Milestone 3 (DoH aggregation);\nuse --preset <name> meanwhile\n",
                     .{},
                 );
                 std.process.exit(1);
@@ -186,7 +186,7 @@ fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr
     var rng = cidr.Rng.seed(seed);
     const cidrs = try cidr.parseAll(arena, def.cidrs);
     const ips = try cidr.sample(arena, cidrs, &rng);
-    const results = try prober.run(init.io, arena, ips, def.host, concurrency, out);
+    const results = try prober.run(init.io, arena, ips, def.host, def.concurrency orelse concurrency, out);
     return .{ .probed = ips.len, .results = results };
 }
 

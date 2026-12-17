@@ -14,7 +14,7 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 - **Zero daemon** — runs once, exits. No background service, nothing to uninstall. Privilege escalation happens only at the final `/etc/hosts` write (and only if needed).
 - **Tiny, dependency-free** — ~95% Zig standard library (`std.net`, `std.crypto.tls`, `std.json`, `std.Thread.Pool`); a single 1–2 MB static binary per platform.
 - **Three sources, one interface** — every IP source implements `IpProvider`:
-  - **CIDR** — sample official public CIDR ranges (Cloudflare, Fastly, CloudFront)
+  - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny)
   - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 9.9.9.9, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
   - **Static** — your own multi-node list from `spinip.json`
 
@@ -36,7 +36,7 @@ Until `v0.1.0` is tagged, build from source — see below.
 ## Usage
 
 ```sh
-spinip                       # scan all built-in presets: cloudflare, fastly, cloudfront
+spinip                       # scan all built-in presets: cloudflare, fastly, cloudfront, bunny
 spinip --preset cloudflare   # scan one provider
 spinip --force               # rescan everything now, ignoring the cache
 spinip github.com            # probe a domain's own IPs (Milestone 3)
@@ -48,7 +48,7 @@ Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is
 rescanned. If it degraded, the previously ranked IPs are retried in order
 and the first healthy one is promoted; only when none of the known-good IPs
-answers does spinip redo the full ~4400-candidate sweep. The first run (or
+answers does spinip redo the full ~6000-candidate sweep. The first run (or
 `--force`) scans everything.
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
@@ -77,7 +77,7 @@ Candidates flow through a measurement funnel, so slow or dead nodes never waste 
 | L2 · TLS handshake | real SNI handshake latency against `IP:443` | Top 15 |
 | L3 · HTTP download | throughput (MB/s), TTFB, colo code over a 2 s fetch | ranked |
 
-Probes run in a bounded thread pool (default concurrency 128 — friendly to home-router NAT tables), each worker on its own arena allocator.
+Probes run in a bounded thread pool (default concurrency 128 — friendly to home-router NAT tables), each worker on its own arena allocator. Providers that publish scattered single hosts instead of anycast ranges (Bunny) probe at a lower fixed width: a 128-wide SYN burst to such ranges gets dropped wholesale by NATs and rate filters.
 
 ## Build from source
 

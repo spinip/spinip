@@ -492,11 +492,12 @@ pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u
     if (spawned == 0) httpWorker(&shared);
     for (threads[0..spawned]) |*t| t.join();
 
-    // L3 failures are dropped, not zeroed into the ranking — a `0 ms TLS`
-    // entry sorting ahead of real results reads like a recommendation.
+    // L3 failures are dropped, not zeroed into the ranking — a row whose
+    // download never produced a first byte says nothing about speed, and
+    // letting it sit at the top reads like a recommendation.
     var ranked: std.ArrayList(Result) = .empty;
     for (results) |r| {
-        if (r.tls_ms == 0 and r.ttfb_ms == 0 and r.throughput_mbps == 0) continue;
+        if (r.ttfb_ms == 0 and r.throughput_mbps == 0) continue;
         try ranked.append(arena, r);
     }
     if (ranked.items.len == 0) return error.NoHttpCandidates;
