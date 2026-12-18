@@ -1,9 +1,12 @@
 const std = @import("std");
 const Io = std.Io;
 
+const atomic = @import("atomic.zig");
 const cache = @import("cache.zig");
 const cidr = @import("cidr.zig");
+const flush = @import("flush.zig");
 const prober = @import("prober.zig");
+const service = @import("service.zig");
 
 const version = "0.1.0";
 
@@ -11,21 +14,32 @@ const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
     \\
     \\Usage:
-    \\  spinip                       scan all built-in presets (cloudflare, fastly, cloudfront, bunny)
-    \\  spinip --preset <name>       scan one provider
-    \\  spinip [options] <domain>... probe a domain's own IPs (Milestone 3)
+    \\  spinip                       verify every preset and show the winners — reads only
+    \\  spinip run                   pin the winners into /etc/hosts (the only sudo step)
+    \\  spinip check                 the default, spelled out: results, never writes
     \\  spinip clean                 remove the spinip block from /etc/hosts
+    \\  spinip service <cmd>         periodic re-verification: start | stop | restart
+    \\  spinip --preset <name>       limit a run to one provider
+    \\  spinip [options] <domain>... probe a domain's own IPs (Milestone 3)
     \\
     \\Options:
     \\  -h, --help                     show this help
     \\  -V, --version                  print version
-    \\      --dry-run                  probe and print the ranking; don't write /etc/hosts
+    \\      --dry-run                  alias of `check`
     \\      --force                    rescan every target now, ignoring the cache
-    \\      --check                    health-check current pins only (0.5 s)
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
     \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
+    \\      --tsv                      extended TSV: `---` sections of `key: value` meta + TSV tables
+    \\      --tty                      force the human view (default when stdout is a tty)
+    \\      --yml                      one YAML document per section
+    \\      --json                     one JSON array of section objects
+    \\
+    \\Output mode defaults to auto: a tty gets the human view, a pipe gets
+    \\the extended TSV. The four flags override auto and are mutually
+    \\exclusive. Scan progress goes to stderr unless the human view is on,
+    \\so piped output stays parseable.
     \\
     \\Runs are incremental: the cached best IP is re-verified with a single
     \\handshake; while it stays healthy nothing is rescanned. If it degraded,
@@ -33,12 +47,23 @@ const usage =
     \\one is promoted — only when none of them answer is the full sweep
     \\redone. The first run (or --force) scans everything.
     \\
+    \\`run` pins the best IP per preset into /etc/hosts between spinip
+    \\markers; everything outside the markers is left untouched. The write
+    \\goes through sudo only for that one file, and `spinip clean` removes
+    \\the block and restores the file.
+    \\
+    \\`service start` registers a launchd daemon (macOS), systemd timer
+    \\(Linux) or scheduled task (Windows) that runs `spinip run` every 6 h
+    \\as root, so degraded pins are replaced without a terminal. spinip
+    \\itself still runs and exits; the schedule belongs to the service
+    \\manager, and installing or removing it costs one sudo.
+    \\
     \\spinip is intended for lawful network connectivity testing, operations
     \\monitoring, and evaluation of self-hosted multi-node links only.
     \\
 ;
 
-const Action = enum { run, clean };
+const Action = enum { run, check, clean, service };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -48,16 +73,23 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_file_writer.interface;
     defer out.flush() catch {};
 
+    var stderr_buffer: [4096]u8 = undefined;
+    var stderr_file_writer: Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
+    const err_out = &stderr_file_writer.interface;
+    defer err_out.flush() catch {};
+
     const args = try init.minimal.args.toSlice(arena);
 
-    var action: Action = .run;
-    var dry_run = false;
+    // Bare `spinip` never escalates: it verifies and reports. Writing hosts
+    // is an explicit `run`.
+    var action: Action = .check;
     var force = false;
-    var check = false;
     var no_cache = false;
     var preset: ?[]const u8 = null;
     var config: ?[]const u8 = null;
     var concurrency: u16 = 128;
+    var mode_flag: ?Mode = null;
+    var service_cmd: service.Command = .start;
 
     var domains: [64][]const u8 = undefined;
     var n_domains: usize = 0;
@@ -72,11 +104,9 @@ pub fn main(init: std.process.Init) !void {
             try out.writeAll("spinip " ++ version ++ "\n");
             return;
         } else if (is(arg, "--dry-run")) {
-            dry_run = true;
+            action = .check;
         } else if (is(arg, "--force")) {
             force = true;
-        } else if (is(arg, "--check")) {
-            check = true;
         } else if (is(arg, "--no-cache")) {
             no_cache = true;
         } else if (is(arg, "--preset")) {
@@ -89,8 +119,35 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("spinip: --concurrency expects a number\n", .{});
                 std.process.exit(2);
             };
+        } else if (is(arg, "--tsv")) {
+            setMode(&mode_flag, .tsv, arg);
+        } else if (is(arg, "--tty")) {
+            setMode(&mode_flag, .tty, arg);
+        } else if (is(arg, "--yml")) {
+            setMode(&mode_flag, .yml, arg);
+        } else if (is(arg, "--json")) {
+            setMode(&mode_flag, .json, arg);
+        } else if (is(arg, "run") and n_domains == 0) {
+            action = .run;
+        } else if (is(arg, "apply") and n_domains == 0) {
+            action = .run; // pre-release alias; the service verb is `run`
+        } else if (is(arg, "check") and n_domains == 0) {
+            action = .check;
         } else if (is(arg, "clean") and n_domains == 0) {
             action = .clean;
+        } else if (is(arg, "service") and n_domains == 0) {
+            const sub = try valueOf(args, &i, "service");
+            if (is(sub, "start")) {
+                service_cmd = .start;
+            } else if (is(sub, "stop")) {
+                service_cmd = .stop;
+            } else if (is(sub, "restart")) {
+                service_cmd = .restart;
+            } else {
+                std.debug.print("spinip: unknown service command '{s}' (start | stop | restart)\n", .{sub});
+                std.process.exit(2);
+            }
+            action = .service;
         } else if (arg.len > 0 and arg[0] == '-') {
             std.debug.print("spinip: unknown option: {s}\n\n", .{arg});
             std.debug.print("{s}", .{usage});
@@ -101,19 +158,38 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    const mode: Mode = mode_flag orelse if (Io.File.stdout().isTty(init.io) catch false) .tty else .tsv;
+    const human = mode == .tty;
+
     switch (action) {
         .clean => {
-            // TODO(M2): atomic.zig — strip the spinip block, keep everything else.
-            std.debug.print("spinip: `clean` is not implemented yet (Milestone 2)\n", .{});
-            std.process.exit(1);
+            const outcome = atomic.cleanHosts(init.io, arena) catch |err| {
+                std.debug.print("spinip: cleaning {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
+                std.process.exit(1);
+            };
+            if (human) {
+                switch (outcome) {
+                    .written => {
+                        try out.print("spinip: removed the spinip block from {s}\n", .{atomic.hosts_path});
+                        if (flush.flush(init.io, arena)) try out.print("spinip: resolver cache flushed\n", .{});
+                    },
+                    .unchanged => try out.print("spinip: no spinip block in {s}\n", .{atomic.hosts_path}),
+                }
+            } else {
+                if (outcome == .written and flush.flush(init.io, arena)) {
+                    std.debug.print("spinip: resolver cache flushed\n", .{});
+                }
+                const cs = [_]Section{.{ .kind = .status, .phase = "clean", .outcome = switch (outcome) {
+                    .written => "written",
+                    .unchanged => "unchanged",
+                } }};
+                try render(mode, arena, out, &cs);
+            }
         },
-        .run => {
+        .service => try service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out),
+        .run, .check => {
             if (config != null) {
                 std.debug.print("spinip: --config arrives with Milestone 3; use --preset meanwhile\n", .{});
-                std.process.exit(1);
-            }
-            if (check) {
-                std.debug.print("spinip: --check arrives with Milestone 3\n", .{});
                 std.process.exit(1);
             }
 
@@ -137,15 +213,18 @@ pub fn main(init: std.process.Init) !void {
                 break :blk all;
             };
 
-            if (!dry_run) {
-                std.debug.print("spinip: writing /etc/hosts arrives with Milestone 2 — this run only prints rankings\n", .{});
-            }
-
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
             const use_cache = !no_cache and home_dir != null;
             const now = cache.nowSeconds(init.io);
+
+            // The tty view narrates to stdout; machine modes keep stdout pure
+            // data and send the scan narration to stderr instead.
+            const probe_out = if (human) out else err_out;
+
+            var sections: std.ArrayList(Section) = .empty;
+            var pins: std.ArrayList(atomic.Entry) = .empty;
 
             // Per preset, in table order: a cached ranking is verified, not
             // trusted — one handshake against the cached best decides
@@ -158,22 +237,78 @@ pub fn main(init: std.process.Init) !void {
                     entry = cache.loadAny(init.io, arena, home_dir.?, key) catch null;
                 }
                 if (entry) |e| {
-                    if (try revalidatePreset(init, arena, home_dir.?, def, e, out)) continue;
+                    if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, human, out)) |best| {
+                        try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
+                        continue;
+                    }
                 }
-                if (scanPreset(init, arena, def, concurrency, out)) |scan| {
+                if (scanPreset(init, arena, def, concurrency, probe_out)) |scan| {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
                     if (!no_cache) saveScan(init, arena, key, scan.results);
-                    try printRanking(out, def.name, scan.probed, scan.results);
+                    if (human) try printRanking(out, def.name, scan.probed, scan.results);
+                    try sections.append(arena, .{
+                        .kind = .ranking,
+                        .preset = def.name,
+                        .source = "scan",
+                        .scanned_at = now,
+                        .probed = scan.probed,
+                        .rows = try rowsFromScan(arena, scan.results),
+                    });
+                    if (scan.results.len > 0) {
+                        const best = scan.results[0];
+                        var ip_buf: [16]u8 = undefined;
+                        try pins.append(arena, try pinEntry(arena, def, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.coloSlice()));
+                    }
                 } else |err| {
                     std.debug.print("spinip: scan of {s} failed: {s}\n", .{ def.name, @errorName(err) });
-                    // Fall back to any cached ranking below.
-                    if (entry) |e| try printCached(arena, out, e, now);
+                    if (entry) |e| {
+                        if (human) try printCached(arena, out, e, now);
+                        try sections.append(arena, .{
+                            .kind = .ranking,
+                            .preset = def.name,
+                            .source = "cache",
+                            .status = "scan-failed",
+                            .scanned_at = e.scanned_at,
+                            .rows = try rowsFromCache(arena, e.results),
+                        });
+                    } else {
+                        try sections.append(arena, .{
+                            .kind = .ranking,
+                            .preset = def.name,
+                            .source = "scan",
+                            .status = "failed",
+                            .scanned_at = now,
+                        });
+                    }
                 }
             }
 
-            if (dry_run) {
-                try out.print("\n--dry-run: /etc/hosts untouched (pinning arrives with Milestone 2)\n", .{});
+            if (action == .check) {
+                if (human) try out.print("\n[check] {s} untouched\n", .{atomic.hosts_path});
+                try sections.append(arena, .{ .kind = .status, .phase = "check", .outcome = "untouched" });
+            } else if (pins.items.len == 0) {
+                std.debug.print("spinip: nothing verified this run — {s} left untouched\n", .{atomic.hosts_path});
+                try sections.append(arena, .{ .kind = .status, .phase = "hosts", .outcome = "untouched" });
+            } else {
+                const outcome = atomic.writeHosts(init.io, arena, pins.items) catch |err| {
+                    std.debug.print("spinip: writing {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
+                    std.process.exit(1);
+                };
+                if (human) switch (outcome) {
+                    .unchanged => try out.print("\n[hosts] {s} already holds this run's pins\n", .{atomic.hosts_path}),
+                    .written => {
+                        try out.print("\n[hosts] pinned into {s} (spinip clean undoes):\n", .{atomic.hosts_path});
+                        for (pins.items) |e| try out.print("  {s:<16} {s}\n", .{ e.ip, e.host });
+                        if (flush.flush(init.io, arena)) try out.print("[dns] resolver cache flushed\n", .{});
+                    },
+                };
+                try sections.append(arena, .{ .kind = .hosts, .phase = "hosts", .outcome = switch (outcome) {
+                    .written => "written",
+                    .unchanged => "unchanged",
+                }, .pins = pins.items });
             }
+
+            try render(mode, arena, out, sections.items);
         },
     }
 }
@@ -192,7 +327,7 @@ fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr
 
 fn printRanking(out: *Io.Writer, name: []const u8, probed: usize, results: []const prober.Result) !void {
     try out.print("\n{s} — top {d} edge IPs ({d} candidates probed)\n", .{ name, results.len, probed });
-    try out.print("  {s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
+    try out.print("\x1b[1m  {s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
     for (results, 0..) |r, idx| {
         var ip_buf: [16]u8 = undefined;
         try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{
@@ -216,27 +351,39 @@ fn printCached(arena: std.mem.Allocator, out: *Io.Writer, entry: cache.Entry, no
 /// Health-check path for a cached ranking: verify the cached best with a
 /// single handshake; if it degraded, walk the previously ranked IPs in
 /// order and stop at the first one still within the baseline's tolerance.
-/// Returns true when the cache answer suffices (replay or repair); false
-/// when the caller must run the full sweep.
+/// Returns the effective best row when the cache answer suffices (replay
+/// or repair); null when the caller must run the full sweep.
 fn revalidatePreset(
     init: std.process.Init,
     arena: std.mem.Allocator,
     home_dir: Io.Dir,
     def: *const cidr.Preset,
     entry: cache.Entry,
+    sections: *std.ArrayList(Section),
+    human: bool,
     out: *Io.Writer,
-) !bool {
-    if (entry.results.len == 0) return false;
+) !?cache.ProbeResult {
+    if (entry.results.len == 0) return null;
     const baseline = entry.results[0].tls_ms;
-    if (!(baseline > 0)) return false;
+    if (!(baseline > 0)) return null;
     const limit = baseline * prober.degrade_tolerance;
 
     const best = entry.results[0];
-    if (prober.verifyProbe(init.io, arena, parseIp4(best.ip) orelse return false, def.host)) |ms| {
+    if (prober.verifyProbe(init.io, arena, parseIp4(best.ip) orelse return null, def.host)) |ms| {
         if (ms <= limit) {
-            try out.print("[ok] {s}: best {s} still healthy ({d:.0} ms vs {d:.0} ms baseline) — nothing rescanned\n", .{ def.name, best.ip, ms, baseline });
-            try printCached(arena, out, entry, cache.nowSeconds(init.io));
-            return true;
+            if (human) {
+                try out.print("[ok] {s}: best {s} still healthy ({d:.0} ms vs {d:.0} ms baseline) — nothing rescanned\n", .{ def.name, best.ip, ms, baseline });
+                try printCached(arena, out, entry, cache.nowSeconds(init.io));
+            }
+            try sections.append(arena, .{
+                .kind = .ranking,
+                .preset = def.name,
+                .source = "cache",
+                .status = "ok",
+                .scanned_at = entry.scanned_at,
+                .rows = try rowsFromCache(arena, entry.results),
+            });
+            return best;
         }
     }
 
@@ -254,20 +401,41 @@ fn revalidatePreset(
             results[w] = old;
             w += 1;
         }
-        const refreshed = cache.Entry{ .key = entry.key, .scanned_at = cache.nowSeconds(init.io), .results = results };
+        const now = cache.nowSeconds(init.io);
+        const refreshed = cache.Entry{ .key = entry.key, .scanned_at = now, .results = results };
         cache.save(init.io, arena, home_dir, refreshed) catch |err| {
             std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
         };
-        try out.print("[revalidate] {s}: best {s} degraded; recovered with {s} ({d:.0} ms) — ranking updated\n", .{ def.name, best.ip, r.ip, ms });
-        try printCached(arena, out, refreshed, cache.nowSeconds(init.io));
-        return true;
+        if (human) {
+            try out.print("[revalidate] {s}: best {s} degraded; recovered with {s} ({d:.0} ms) — ranking updated\n", .{ def.name, best.ip, r.ip, ms });
+            try printCached(arena, out, refreshed, now);
+        }
+        try sections.append(arena, .{
+            .kind = .ranking,
+            .preset = def.name,
+            .source = "revalidate",
+            .status = "degraded-recovered",
+            .scanned_at = now,
+            .rows = try rowsFromCache(arena, refreshed.results),
+        });
+        return refreshed.results[0];
     }
-    return false;
+    return null;
 }
 
 fn parseIp4(text: []const u8) ?[4]u8 {
     const addr = std.Io.net.Ip4Address.parse(text, 0) catch return null;
     return addr.bytes;
+}
+
+/// The hosts line for a preset's winner: the pair that was actually
+/// measured, tagged with its owner so later partial runs preserve it.
+fn pinEntry(arena: std.mem.Allocator, def: *const cidr.Preset, ip: []const u8, tls_ms: f64, throughput_mbps: f64, colo: []const u8) !atomic.Entry {
+    const note = if (colo.len > 0)
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}MB/s {s}", .{ tls_ms, throughput_mbps, colo })
+    else
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}MB/s", .{ tls_ms, throughput_mbps });
+    return .{ .owner = def.name, .ip = ip, .host = def.host, .note = note };
 }
 
 fn saveScan(init: std.process.Init, arena: std.mem.Allocator, key: []const u8, results: []const prober.Result) void {
@@ -299,6 +467,214 @@ fn is(arg: []const u8, flag: []const u8) bool {
     return std.mem.eql(u8, arg, flag);
 }
 
+// ---------------------------------------------------------- output modes
+
+const Mode = enum { tsv, tty, yml, json };
+
+const Row = struct {
+    rank: usize,
+    ip: []const u8,
+    tls_ms: f64,
+    ttfb_ms: f64,
+    mbps: f64,
+    colo: []const u8,
+};
+
+/// One `---` section of the document. Rankings carry provenance meta plus
+/// rows; hosts carries phase/outcome plus the pins; status is meta only.
+const Section = struct {
+    kind: enum { ranking, hosts, status },
+    preset: []const u8 = "",
+    source: []const u8 = "",
+    status: []const u8 = "",
+    scanned_at: i64 = 0,
+    probed: usize = 0,
+    rows: []const Row = &.{},
+    phase: []const u8 = "",
+    outcome: []const u8 = "",
+    pins: []const atomic.Entry = &.{},
+};
+
+fn setMode(current: *?Mode, m: Mode, flag: []const u8) void {
+    if (current.* != null) {
+        std.debug.print("spinip: {s} conflicts with an earlier output flag (--tsv | --tty | --yml | --json)\n", .{flag});
+        std.process.exit(2);
+    }
+    current.* = m;
+}
+
+fn rowsFromScan(arena: std.mem.Allocator, results: []const prober.Result) ![]const Row {
+    const rows = try arena.alloc(Row, results.len);
+    for (results, 0..) |r, idx| {
+        const ip_buf = try arena.alloc(u8, 16);
+        rows[idx] = .{
+            .rank = idx + 1,
+            .ip = cidr.formatIp4(r.ip, ip_buf),
+            .tls_ms = r.tls_ms,
+            .ttfb_ms = r.ttfb_ms,
+            .mbps = r.throughput_mbps,
+            .colo = try arena.dupe(u8, r.coloSlice()),
+        };
+    }
+    return rows;
+}
+
+fn rowsFromCache(arena: std.mem.Allocator, results: []const cache.ProbeResult) ![]const Row {
+    const rows = try arena.alloc(Row, results.len);
+    for (results, 0..) |r, idx| {
+        rows[idx] = .{
+            .rank = idx + 1,
+            .ip = r.ip,
+            .tls_ms = r.tls_ms,
+            .ttfb_ms = r.ttfb_ms,
+            .mbps = r.throughput_mbps,
+            .colo = r.colo,
+        };
+    }
+    return rows;
+}
+
+fn render(mode: Mode, arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
+    switch (mode) {
+        .tsv => try renderTsv(out, sections),
+        .yml => try renderYml(arena, out, sections),
+        .json => try renderJson(arena, out, sections),
+        // The tty view was narrated while the data was gathered.
+        .tty => {},
+    }
+}
+
+fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
+    for (sections) |s| {
+        try out.writeAll("---\n");
+        switch (s.kind) {
+            .ranking => {
+                try out.print("preset: {s}\n", .{s.preset});
+                try out.print("source: {s}\n", .{s.source});
+                if (s.status.len > 0) try out.print("status: {s}\n", .{s.status});
+                try out.print("scanned_at: {d}\n", .{s.scanned_at});
+                if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
+                try out.writeAll("---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n");
+                for (s.rows) |r| {
+                    try out.print("{d}\t{s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
+                }
+            },
+            .hosts => {
+                try out.print("phase: {s}\n", .{s.phase});
+                try out.print("outcome: {s}\n", .{s.outcome});
+                try out.writeAll("---\nowner\tip\thost\n");
+                for (s.pins) |p| {
+                    try out.print("{s}\t{s}\t{s}\n", .{ p.owner, p.ip, p.host });
+                }
+            },
+            .status => {
+                try out.print("phase: {s}\n", .{s.phase});
+                try out.print("outcome: {s}\n", .{s.outcome});
+                try out.writeAll("---\n");
+            },
+        }
+    }
+}
+
+fn ymlQuote(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.append(arena, '"');
+    for (s) |ch| switch (ch) {
+        '"' => try buf.appendSlice(arena, "\\\""),
+        '\\' => try buf.appendSlice(arena, "\\\\"),
+        '\n' => try buf.appendSlice(arena, "\\n"),
+        else => try buf.append(arena, ch),
+    };
+    try buf.append(arena, '"');
+    return buf.toOwnedSlice(arena);
+}
+
+fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
+    for (sections) |s| {
+        try out.writeAll("---\n");
+        switch (s.kind) {
+            .ranking => {
+                try out.print("preset: {s}\n", .{try ymlQuote(arena, s.preset)});
+                try out.print("source: {s}\n", .{try ymlQuote(arena, s.source)});
+                if (s.status.len > 0) try out.print("status: {s}\n", .{try ymlQuote(arena, s.status)});
+                try out.print("scanned_at: {d}\n", .{s.scanned_at});
+                if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
+                if (s.rows.len == 0) {
+                    try out.writeAll("rows: []\n");
+                } else {
+                    try out.writeAll("rows:\n");
+                    for (s.rows) |r| {
+                        try out.print("  - {{ rank: {d}, ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s} }}\n", .{
+                            r.rank, try ymlQuote(arena, r.ip), r.tls_ms, r.ttfb_ms, r.mbps, try ymlQuote(arena, r.colo),
+                        });
+                    }
+                }
+            },
+            .hosts => {
+                try out.print("phase: {s}\n", .{try ymlQuote(arena, s.phase)});
+                try out.print("outcome: {s}\n", .{try ymlQuote(arena, s.outcome)});
+                if (s.pins.len == 0) {
+                    try out.writeAll("pins: []\n");
+                } else {
+                    try out.writeAll("pins:\n");
+                    for (s.pins) |p| {
+                        try out.print("  - {{ owner: {s}, ip: {s}, host: {s} }}\n", .{
+                            try ymlQuote(arena, p.owner), try ymlQuote(arena, p.ip), try ymlQuote(arena, p.host),
+                        });
+                    }
+                }
+            },
+            .status => {
+                try out.print("phase: {s}\n", .{try ymlQuote(arena, s.phase)});
+                try out.print("outcome: {s}\n", .{try ymlQuote(arena, s.outcome)});
+            },
+        }
+    }
+}
+
+const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8 };
+const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
+
+fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
+    const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    try out.writeAll("[");
+    for (sections, 0..) |s, i| {
+        if (i > 0) try out.writeAll(",");
+        switch (s.kind) {
+            .ranking => {
+                const rows = try arena.alloc(RankRowJson, s.rows.len);
+                for (s.rows, 0..) |r, j| {
+                    rows[j] = .{ .rank = r.rank, .ip = r.ip, .tls_ms = r.tls_ms, .ttfb_ms = r.ttfb_ms, .mbps = r.mbps, .colo = r.colo };
+                }
+                try std.json.Stringify.value(.{
+                    .preset = s.preset,
+                    .source = s.source,
+                    .status = if (s.status.len > 0) s.status else @as(?[]const u8, null),
+                    .scanned_at = s.scanned_at,
+                    .probed = if (s.probed > 0) s.probed else @as(?usize, null),
+                    .rows = rows,
+                }, opts, out);
+            },
+            .hosts => {
+                const pins = try arena.alloc(PinJson, s.pins.len);
+                for (s.pins, 0..) |p, j| pins[j] = .{ .owner = p.owner, .ip = p.ip, .host = p.host };
+                try std.json.Stringify.value(.{
+                    .phase = s.phase,
+                    .outcome = s.outcome,
+                    .pins = pins,
+                }, opts, out);
+            },
+            .status => {
+                try std.json.Stringify.value(.{
+                    .phase = s.phase,
+                    .outcome = s.outcome,
+                }, opts, out);
+            },
+        }
+    }
+    try out.writeAll("]\n");
+}
+
 fn valueOf(args: []const []const u8, i: *usize, flag: []const u8) ![]const u8 {
     i.* += 1;
     if (i.* >= args.len) {
@@ -312,8 +688,65 @@ test "version is semver-shaped" {
     try std.testing.expect(std.mem.indexOfScalar(u8, version, '.') != null);
 }
 
+const testing = std.testing;
+
+test "renderers agree on the section structure" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sections = [_]Section{
+        .{ .kind = .ranking, .preset = "cloudflare", .source = "cache", .status = "ok", .scanned_at = 1766100000, .rows = &.{
+            .{ .rank = 1, .ip = "104.18.39.127", .tls_ms = 125.3, .ttfb_ms = 131, .mbps = 11.8, .colo = "SIN" },
+        } },
+        .{ .kind = .hosts, .phase = "hosts", .outcome = "written", .pins = &.{
+            .{ .owner = "cloudflare", .ip = "104.18.39.127", .host = "speed.cloudflare.com" },
+        } },
+        .{ .kind = .status, .phase = "check", .outcome = "untouched" },
+    };
+
+    {
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        try renderTsv(&buf.writer, &sections);
+        const text = buf.written();
+        try testing.expect(std.mem.startsWith(u8, text, "---\npreset: cloudflare\nsource: cache\nstatus: ok\nscanned_at: 1766100000\n---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n"));
+        try testing.expect(std.mem.indexOf(u8, text, "1\t104.18.39.127\t125.30\t131.00\t11.80\tSIN\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "phase: hosts\noutcome: written\n---\nowner\tip\thost\ncloudflare\t104.18.39.127\tspeed.cloudflare.com\n") != null);
+        try testing.expect(std.mem.endsWith(u8, text, "---\nphase: check\noutcome: untouched\n---\n"));
+    }
+
+    {
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        try renderYml(arena, &buf.writer, &sections);
+        const text = buf.written();
+        try testing.expect(std.mem.indexOf(u8, text, "---\npreset: \"cloudflare\"\nsource: \"cache\"\nstatus: \"ok\"\nscanned_at: 1766100000\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "  - { rank: 1, ip: \"104.18.39.127\", tls_ms: 125.30, ttfb_ms: 131.00, mbps: 11.80, colo: \"SIN\" }\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "  - { owner: \"cloudflare\", ip: \"104.18.39.127\", host: \"speed.cloudflare.com\" }\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "phase: \"check\"\noutcome: \"untouched\"\n") != null);
+    }
+
+    {
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        try renderJson(arena, &buf.writer, &sections);
+        const text = buf.written();
+        try testing.expect(std.mem.startsWith(u8, text, "[{"));
+        try testing.expect(std.mem.endsWith(u8, text, "}]\n"));
+        try testing.expect(std.mem.indexOf(u8, text, "\"preset\":\"cloudflare\"") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"hosts\",\"outcome\":\"written\"") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"check\",\"outcome\":\"untouched\"") != null);
+        // probed=0 is omitted, not emitted as null.
+        try testing.expect(std.mem.indexOf(u8, text, "\"probed\"") == null);
+    }
+}
+
 test {
+    _ = @import("atomic.zig");
     _ = @import("cache.zig");
     _ = @import("cidr.zig");
+    _ = @import("flush.zig");
     _ = @import("prober.zig");
+    _ = @import("service.zig");
 }

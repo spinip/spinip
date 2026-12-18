@@ -1,0 +1,317 @@
+const std = @import("std");
+const Io = std.Io;
+
+const sudo = @import("sudo.zig");
+
+// Block-level idempotent editing of a hosts file. spinip owns exactly the
+// lines between its markers; every other byte of the file is preserved.
+// Writes land via same-directory rename so readers never see a half-written
+// file, and a run whose pins already match the block leaves the file (and
+// its mtime, and the sudo prompt) untouched.
+
+pub const marker_start = "# >>> spinip start >>>";
+pub const marker_end = "# <<< spinip end <<<";
+
+pub const Entry = struct {
+    /// Provider this line belongs to. A line tagged `spinip:<owner>` whose
+    /// owner is not part of the current run is preserved verbatim, so
+    // `spinip --preset cloudflare` must not drop a pinned fastly line.
+    owner: []const u8,
+    ip: []const u8,
+    host: []const u8,
+    note: []const u8 = "",
+};
+
+pub const hosts_path: []const u8 = switch (@import("builtin").os.tag) {
+    .windows => "C:/Windows/System32/drivers/etc/hosts",
+    else => "/etc/hosts",
+};
+
+pub const Outcome = enum {
+    /// File content changed on disk.
+    written,
+    /// Desired state already present; nothing was written.
+    unchanged,
+};
+
+pub fn writeHosts(io: Io, arena: std.mem.Allocator, entries: []const Entry) !Outcome {
+    var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
+    defer etc.close(io);
+
+    const p = try plan(io, arena, etc, std.fs.path.basename(hosts_path), entries);
+    if (!p.changed) return .unchanged;
+    storeDirect(io, etc, std.fs.path.basename(hosts_path), p.new_content) catch |err| switch (err) {
+        error.AccessDenied => try storeSudo(io, arena, hosts_path, p.new_content),
+        else => return err,
+    };
+    return .written;
+}
+
+pub fn cleanHosts(io: Io, arena: std.mem.Allocator) !Outcome {
+    var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
+    defer etc.close(io);
+    return cleanIn(io, arena, etc, std.fs.path.basename(hosts_path));
+}
+
+/// Byte range of the spinip block: the first byte of the start-marker line
+/// through the first byte after the end-marker line's newline.
+const Span = struct { start: usize, end: usize };
+
+fn findBlock(content: []const u8) !?Span {
+    var start: ?usize = null;
+    var off: usize = 0;
+    while (off <= content.len) {
+        const nl = std.mem.indexOfScalarPos(u8, content, off, '\n') orelse content.len;
+        const line = content[off..nl];
+        if (isMarkerLine(line, marker_start)) {
+            if (start != null) return error.StrayMarker;
+            start = off;
+        } else if (isMarkerLine(line, marker_end)) {
+            if (start == null) return error.StrayMarker;
+            return Span{ .start = start.?, .end = if (nl < content.len) nl + 1 else content.len };
+        }
+        if (nl == content.len) break;
+        off = nl + 1;
+    }
+    if (start != null) return error.UnterminatedBlock;
+    return null;
+}
+
+fn isMarkerLine(line: []const u8, marker: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), marker);
+}
+
+const Plan = struct {
+    new_content: []const u8,
+    changed: bool,
+};
+
+fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8, entries: []const Entry) !Plan {
+    const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    const span = try findBlock(content);
+
+    // Lines the current run does not re-own survive verbatim.
+    var preserved: std.ArrayList([]const u8) = .empty;
+    if (span) |s| {
+        var it = std.mem.splitScalar(u8, content[s.start..s.end], '\n');
+        while (it.next()) |line| {
+            if (isMarkerLine(line, marker_start) or isMarkerLine(line, marker_end)) continue;
+            const t = std.mem.trim(u8, line, " \t\r");
+            if (t.len == 0) continue;
+            var replaced = false;
+            if (ownerOf(t)) |o| {
+                for (entries) |e| {
+                    if (std.mem.eql(u8, o, e.owner)) {
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if (!replaced) try preserved.append(arena, t);
+        }
+    }
+
+    const block = try renderBlock(arena, entries, preserved.items);
+    const new_content = try splice(arena, content, span, block);
+    return .{ .new_content = new_content, .changed = !std.mem.eql(u8, new_content, content) };
+}
+
+/// The `spinip:<owner>` token tagging a block line, or null for foreign lines.
+fn ownerOf(line: []const u8) ?[]const u8 {
+    const at = std.mem.indexOf(u8, line, "spinip:") orelse return null;
+    const rest = line[at + "spinip:".len ..];
+    const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+    if (end == 0) return null;
+    return rest[0..end];
+}
+
+fn renderBlock(arena: std.mem.Allocator, entries: []const Entry, preserved: []const []const u8) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, marker_start ++ "\n");
+    for (preserved) |line| {
+        try buf.appendSlice(arena, line);
+        try buf.append(arena, '\n');
+    }
+    for (entries) |e| {
+        const line = try std.fmt.allocPrint(arena, "{s:<16} {s:<26} # spinip:{s}{s}\n", .{ e.ip, e.host, e.owner, e.note });
+        try buf.appendSlice(arena, line);
+    }
+    try buf.appendSlice(arena, marker_end ++ "\n");
+    return buf.toOwnedSlice(arena);
+}
+
+fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (span) |s| {
+        try out.appendSlice(arena, content[0..s.start]);
+        try out.appendSlice(arena, block);
+        try out.appendSlice(arena, content[s.end..]);
+        return out.toOwnedSlice(arena);
+    }
+    if (content.len > 0) {
+        try out.appendSlice(arena, content);
+        // No decorative blank separator: clean must restore the pre-spinip
+        // file byte for byte, so append nothing beyond newline termination.
+        if (content[content.len - 1] != '\n') try out.append(arena, '\n');
+    }
+    try out.appendSlice(arena, block);
+    return out.toOwnedSlice(arena);
+}
+
+/// Testable core of `writeHosts` for dirs the caller can already write.
+fn writeIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8, entries: []const Entry) !Outcome {
+    const p = try plan(io, arena, base_dir, sub_path, entries);
+    if (!p.changed) return .unchanged;
+    try storeDirect(io, base_dir, sub_path, p.new_content);
+    return .written;
+}
+
+fn cleanIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8) !Outcome {
+    const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return .unchanged,
+        else => return err,
+    };
+    const span = (try findBlock(content)) orelse return .unchanged;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, content[0..span.start]);
+    try out.appendSlice(arena, content[span.end..]);
+    try storeDirect(io, base_dir, sub_path, try out.toOwnedSlice(arena));
+    return .written;
+}
+
+fn storeDirect(io: Io, base_dir: Io.Dir, sub_path: []const u8, content: []const u8) !void {
+    var af = try base_dir.createFileAtomic(io, sub_path, .{ .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, content);
+    try af.replace(io);
+}
+
+/// Privilege-isolated fallback for root-owned hosts files: one sudo
+/// invocation that stages the new content in a sibling temp file and renames
+/// it over the target, so the swap stays atomic.
+fn storeSudo(io: Io, arena: std.mem.Allocator, abs_path: []const u8, content: []const u8) !void {
+    var seed: [8]u8 = undefined;
+    io.random(&seed);
+    const tmp = try std.fmt.allocPrint(arena, "{s}.spinip{x}.tmp", .{ abs_path, @as(u64, @bitCast(seed)) });
+    const script = try std.fmt.allocPrint(arena, "cat > '{s}' && chmod 644 '{s}' && mv -f '{s}' '{s}'", .{ tmp, tmp, tmp, abs_path });
+    try sudo.run(io, script, content);
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+fn seedFile(io: Io, dir: Io.Dir, sub_path: []const u8, content: []const u8) !void {
+    var f = try dir.createFile(io, sub_path, .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, content);
+}
+
+fn readBack(io: Io, arena: std.mem.Allocator, dir: Io.Dir, sub_path: []const u8) ![]const u8 {
+    return dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20));
+}
+
+test "write creates the block in a missing file and is idempotent" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com", .note = " tls 130ms SIN" }};
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+    const once = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.indexOf(u8, once, marker_start) != null);
+    try testing.expect(std.mem.indexOf(u8, once, "104.16.1.1") != null);
+
+    try testing.expectEqual(Outcome.unchanged, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+    try testing.expectEqualStrings(once, try readBack(io, arena, tmp.dir, "hosts"));
+}
+
+test "foreign content survives byte for byte across rewrites" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const before = "127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n";
+    try seedFile(io, tmp.dir, "hosts", before);
+
+    const first = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &first));
+    const second = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.9.9", .host = "speed.cloudflare.com" }};
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &second));
+
+    const after = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.startsWith(u8, after, before));
+    try testing.expect(std.mem.indexOf(u8, after, "104.16.9.9") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "104.16.1.1") == null);
+}
+
+test "lines of providers not in the current run are preserved" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const both = [_]Entry{
+        .{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" },
+        .{ .owner = "fastly", .ip = "151.101.1.1", .host = "www.fastly.com" },
+    };
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &both));
+
+    // A later `spinip --preset cloudflare` must not drop the fastly pin.
+    const only_cf = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.2.2", .host = "speed.cloudflare.com" }};
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &only_cf));
+
+    const after = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.indexOf(u8, after, "151.101.1.1") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "104.16.2.2") != null);
+}
+
+test "clean restores the pre-spinip file exactly" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const before = "127.0.0.1\tlocalhost\n::1\tlocalhost\n";
+    try seedFile(io, tmp.dir, "hosts", before);
+    const entries = [_]Entry{.{ .owner = "bunny", .ip = "89.187.188.227", .host = "bunny.net" }};
+    _ = try writeIn(io, arena, tmp.dir, "hosts", &entries);
+    try testing.expectEqual(Outcome.written, try cleanIn(io, arena, tmp.dir, "hosts"));
+    try testing.expectEqualStrings(before, try readBack(io, arena, tmp.dir, "hosts"));
+    try testing.expectEqual(Outcome.unchanged, try cleanIn(io, arena, tmp.dir, "hosts"));
+}
+
+test "malformed blocks are refused, not guessed at" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1 localhost\n" ++ marker_start ++ "\n1.2.3.4 example.com\n");
+    const entries = [_]Entry{.{ .owner = "x", .ip = "1.1.1.1", .host = "example.org" }};
+    try testing.expectError(error.UnterminatedBlock, writeIn(io, arena, tmp.dir, "hosts", &entries));
+
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1 localhost\n" ++ marker_end ++ "\n");
+    try testing.expectError(error.StrayMarker, writeIn(io, arena, tmp.dir, "hosts", &entries));
+}
+
+test "owner token parsing" {
+    try testing.expectEqualStrings("cloudflare", ownerOf("104.16.1.1  speed.cloudflare.com  # spinip:cloudflare tls 130ms") orelse return error.Miss);
+    try testing.expect(ownerOf("1.2.3.4 hand.added.example.com") == null);
+    try testing.expect(ownerOf("# spinip:") == null);
+}

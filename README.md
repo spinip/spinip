@@ -11,7 +11,7 @@
 
 CDN front doors are Anycast: the same hostname is served by many edge IPs, and the one your resolver picks is not always the fastest from your network. SpinIP benchmarks candidate IPs with **real traffic** — TCP handshake, then a real TLS handshake with SNI, then an HTTP download — and pins the winners into `/etc/hosts`, atomically and idempotently.
 
-- **Zero daemon** — runs once, exits. No background service, nothing to uninstall. Privilege escalation happens only at the final `/etc/hosts` write (and only if needed).
+- **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `run` write — a bare `spinip` never escalates.
 - **Tiny, dependency-free** — ~95% Zig standard library (`std.net`, `std.crypto.tls`, `std.json`, `std.Thread.Pool`); a single 1–2 MB static binary per platform.
 - **Three sources, one interface** — every IP source implements `IpProvider`:
   - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny)
@@ -36,13 +36,19 @@ Until `v0.1.0` is tagged, build from source — see below.
 ## Usage
 
 ```sh
-spinip                       # scan all built-in presets: cloudflare, fastly, cloudfront, bunny
-spinip --preset cloudflare   # scan one provider
+spinip                       # verify every preset and show the winners — reads only
+spinip run                   # pin the winners into /etc/hosts (the only sudo step)
+spinip clean                 # remove the spinip block from /etc/hosts
+spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
+spinip --preset cloudflare   # limit a run to one provider
 spinip --force               # rescan everything now, ignoring the cache
 spinip github.com            # probe a domain's own IPs (Milestone 3)
-spinip --check               # 0.5s health check of current pins (Milestone 3)
-spinip clean                 # remove the spinip block from /etc/hosts (Milestone 2)
 ```
+
+A bare `spinip` never escalates: it verifies and reports. Writing hosts is
+the explicit `run`, and installing the periodic schedule is the explicit
+`service start` — both cost one sudo, and a run whose pins already match
+leaves the file (and the sudo prompt) untouched.
 
 Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is
@@ -53,8 +59,7 @@ answers does spinip redo the full ~6000-candidate sweep. The first run (or
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
 the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
-datacenter (colo) each IP landed in. Writing `/etc/hosts` arrives with
-Milestone 2.
+datacenter (colo) each IP landed in.
 
 Scan results are cached under `~/.local/cache/spinip` for one day; the cache is
 per-key JSON that any later run can print instantly.
@@ -63,9 +68,40 @@ SpinIP only ever edits between its own markers and never touches the rest of you
 
 ```
 # >>> spinip start >>>
-140.82.x.x  github.com
+104.18.42.189   speed.cloudflare.com   # spinip:cloudflare tls 223ms 10.8MB/s SIN
 # <<< spinip end <<<
 ```
+
+## Output modes
+
+Output defaults to **auto**: a tty gets the human view, a pipe gets the
+machine format. `--tsv` / `--tty` / `--yml` / `--json` override auto
+(mutually exclusive); scan progress goes to stderr except in the tty view,
+so piped output stays parseable.
+
+The pipe default is an **extended TSV**: `---` lines split the document
+into sections, each a `key: value` metadata head (provenance: preset,
+source, status, `scanned_at`, `probed`) plus a TSV table. Status sections
+carry metadata only:
+
+```
+---
+preset: cloudflare
+source: cache
+status: ok
+scanned_at: 1797636317
+---
+rank	ip	tls_ms	ttfb_ms	mbps	colo
+1	162.159.60.207	320.23	236.84	10.20	SIN
+2	104.18.42.189	223.19	260.25	10.82	SIN
+---
+phase: check
+outcome: untouched
+---
+```
+
+`--yml` emits one YAML document per section, `--json` one JSON array of
+section objects (`spinip --json | jq '.[0].rows[0]'`).
 
 ## How it works
 
@@ -100,7 +136,7 @@ Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all si
 ## Roadmap
 
 - [x] M1 — probe funnel: `spinip --dry-run --preset <name>` prints a real ranking
-- [ ] M2 — atomic, idempotent hosts refresh + `clean` + DNS cache flush
+- [x] M2 — atomic, idempotent hosts refresh + `run`/`check`/`clean` + DNS flush + `service` + output modes
 - [ ] M3 — fast health check, DoH aggregation for bare domains, `--config`
 - [ ] M4 — v0.1.0 release
 
