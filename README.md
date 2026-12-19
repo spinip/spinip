@@ -43,9 +43,10 @@ spinip apply                 # pin the winners into /etc/hosts (the only sudo st
 spinip host                  # show the host table: what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
-spinip --preset cloudflare   # limit a run to one provider
+spinip cloudflare            # a preset name as a plain argument — same as --preset
+spinip test github.com hf.co # speedtest: resolve domains over DoH, rank their edge IPs
+spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
-spinip github.com            # probe a domain's own IPs (Milestone 3)
 ```
 
 A bare `spinip` is `info`: an instant replay of the cached rankings, no
@@ -55,6 +56,13 @@ the periodic schedule is the explicit `service start` — both cost one sudo,
 and a run whose pins already match leaves the file (and the sudo prompt)
 untouched. `info` and `host` are instant reads from the cache and
 `/etc/hosts` respectively — no probing.
+
+`spinip test <domain>...` speedtests any site: each domain is resolved over
+DNS-over-HTTPS (Cloudflare, Google and AliDNS resolvers, answers merged so
+you see the IPs the domain resolves to globally), then the merged candidates
+flow through the same TLS/HTTP funnel and print one ranking per domain. It
+is read-only and never touches `/etc/hosts`; typing a bare domain without a
+verb (`spinip github.com`) routes into it.
 
 Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is
@@ -142,8 +150,9 @@ Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all si
 ## Roadmap
 
 - [x] M1 — probe funnel: `spinip --dry-run --preset <name>` prints a real ranking
-- [x] M2 — atomic, idempotent hosts refresh + `run`/`check`/`clean` + DNS flush + `service` + output modes
-- [ ] M3 — fast health check, DoH aggregation for bare domains, `--config`
+- [x] M2 — atomic, idempotent hosts refresh + verbs + DNS flush + `service` + output modes
+- [x] M3a — `spinip test <domain>...`: DoH aggregation across public resolvers + ranking
+- [ ] M3b — fast health check, `--config`, pinning bare domains
 - [ ] M4 — v0.1.0 release
 
 ## License

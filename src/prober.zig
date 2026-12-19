@@ -426,6 +426,52 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     return res;
 }
 
+/// One HTTPS GET with a custom path and Accept header, returning the whole
+/// response body. Not part of the funnel: this is how the DoH resolver talks
+/// to public resolvers, so no metrics are taken — just bytes.
+pub fn httpsGet(
+    io: Io,
+    arena: std.mem.Allocator,
+    ip: [4]u8,
+    host: []const u8,
+    path: []const u8,
+    accept: []const u8,
+    total_ns: u64,
+) ![]u8 {
+    const c = (try tlsConnect(io, arena, ip, host)).conn;
+    errdefer c.stream.close(io);
+
+    var req_buf: [1024]u8 = undefined;
+    const req = try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: {s}\r\nConnection: close\r\n\r\n", .{ path, host, accept });
+    c.client.writer.writeAll(req) catch return error.WriteFailed;
+    c.client.writer.flush() catch return error.WriteFailed;
+    c.net_writer.interface.flush() catch return error.WriteFailed;
+    c.deadline_reader.deadline = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(total_ns) }), .clock = .awake } };
+
+    var status_line: ?[]const u8 = null;
+    while (true) {
+        const line = c.client.reader.takeSentinel('\n') catch break;
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) break; // end of headers
+        if (status_line == null) status_line = trimmed;
+    }
+    c.stream.close(io);
+
+    if (status_line) |s| {
+        if (std.mem.indexOf(u8, s, " 200") == null) return error.HttpStatus;
+    } else return error.EmptyBody;
+
+    var body: std.ArrayList(u8) = .empty;
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = c.client.reader.readSliceShort(&buf) catch break;
+        if (n == 0) break;
+        try body.appendSlice(arena, buf[0..n]);
+    }
+    if (body.items.len == 0) return error.EmptyBody;
+    return body.items;
+}
+
 fn parseColo(headers: []const u8, out: *[16]u8) void {
     // cf-ray: 9f8e7d6c5b4LAX — colo after the last '-'
     if (headerValue(headers, "cf-ray:")) |v| {

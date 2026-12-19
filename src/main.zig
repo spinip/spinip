@@ -4,6 +4,7 @@ const Io = std.Io;
 const atomic = @import("atomic.zig");
 const cache = @import("cache.zig");
 const cidr = @import("cidr.zig");
+const doh = @import("doh.zig");
 const flush = @import("flush.zig");
 const prober = @import("prober.zig");
 const service = @import("service.zig");
@@ -17,12 +18,13 @@ const usage =
     \\  spinip                       show the current data: cached rankings per preset, instantly
     \\  spinip info                  the default, spelled out: instant cache replay, never probes
     \\  spinip check                 run the verification and show the winners — reads only, never writes
+    \\  spinip test <domain>...      speedtest: resolve each domain over DoH, rank its edge IPs
     \\  spinip apply                 pin the winners into /etc/hosts (the only sudo step)
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
-    \\  spinip --preset <name>       limit a run to one provider
-    \\  spinip [options] <domain>... probe a domain's own IPs (Milestone 3)
+    \\  spinip <preset>...           same as --preset: cloudflare | fastly | cloudfront | bunny
+    \\  spinip [options] <domain>... shorthand for `spinip test <domain>...`
     \\
     \\Options:
     \\  -h, --help                     show this help
@@ -65,7 +67,7 @@ const usage =
     \\
 ;
 
-const Action = enum { apply, check, clean, service, info, host };
+const Action = enum { apply, check, clean, service, info, host, @"test" };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -87,7 +89,8 @@ pub fn main(init: std.process.Init) !void {
     var action: Action = .info;
     var force = false;
     var no_cache = false;
-    var preset: ?[]const u8 = null;
+    var presets_buf: [8][]const u8 = undefined;
+    var n_presets: usize = 0;
     var config: ?[]const u8 = null;
     var concurrency: u16 = 128;
     var mode_flag: ?Mode = null;
@@ -112,7 +115,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (is(arg, "--no-cache")) {
             no_cache = true;
         } else if (is(arg, "--preset")) {
-            preset = try valueOf(args, &i, "--preset");
+            const v = try valueOf(args, &i, "--preset");
+            if (cidr.findPreset(v) == null) {
+                std.debug.print("spinip: unknown preset '{s}' (cloudflare | fastly | cloudfront | bunny)\n", .{v});
+                std.process.exit(2);
+            }
+            addPreset(&presets_buf, &n_presets, v);
         } else if (is(arg, "--config")) {
             config = try valueOf(args, &i, "--config");
         } else if (is(arg, "--concurrency")) {
@@ -133,6 +141,8 @@ pub fn main(init: std.process.Init) !void {
             action = .apply;
         } else if (is(arg, "check") and n_domains == 0) {
             action = .check;
+        } else if (is(arg, "test") and n_domains == 0) {
+            action = .@"test";
         } else if (is(arg, "info") and n_domains == 0) {
             action = .info;
         } else if (is(arg, "host") and n_domains == 0) {
@@ -157,9 +167,34 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("{s}", .{usage});
             std.process.exit(2);
         } else if (n_domains < domains.len) {
-            domains[n_domains] = arg;
-            n_domains += 1;
+            switch (classifyPositional(arg)) {
+                // Preset names read as plain arguments: `spinip check cloudflare`.
+                .preset => addPreset(&presets_buf, &n_presets, arg),
+                .domain => {
+                    domains[n_domains] = stripToDomain(arg);
+                    n_domains += 1;
+                },
+                .invalid => {
+                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | fastly | cloudfront | bunny) nor a domain\n", .{arg});
+                    std.process.exit(2);
+                },
+            }
         }
+    }
+
+    // A named domain is an explicit ask for live numbers, so it routes the
+    // read-only verbs into the speedtest. apply still refuses — pinning a
+    // bare domain arrives with Milestone 3.
+    if (n_domains > 0) {
+        if (action == .info or action == .check) action = .@"test";
+        if (action == .apply) {
+            std.debug.print("spinip: pinning a bare domain arrives with Milestone 3 — `spinip test <domain>` meanwhile\n", .{});
+            std.process.exit(1);
+        }
+    }
+    if (action == .@"test" and n_domains == 0) {
+        std.debug.print("spinip: test needs at least one domain, e.g. `spinip test github.com`\n", .{});
+        std.process.exit(2);
     }
 
     const mode: Mode = mode_flag orelse if (Io.File.stdout().isTty(init.io) catch false) .tty else .tsv;
@@ -180,7 +215,7 @@ pub fn main(init: std.process.Init) !void {
             try render(mode, arena, out, &cs, cache.nowSeconds(init.io));
         },
         .info => {
-            const targets = targetsFor(arena, preset);
+            const targets = targetsFor(arena, presets_buf[0..n_presets]);
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
@@ -224,20 +259,61 @@ pub fn main(init: std.process.Init) !void {
             try render(mode, arena, out, &cs, cache.nowSeconds(init.io));
         },
         .service => try service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out),
+        .@"test" => {
+            const home = init.environ_map.get("HOME");
+            var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
+            defer if (home_dir) |*d| d.close(init.io);
+            const probe_out = if (human) out else err_out;
+            const now = cache.nowSeconds(init.io);
+
+            var sections: std.ArrayList(Section) = .empty;
+            for (domains[0..n_domains]) |domain| {
+                try probe_out.print("spinip: resolving {s} over DoH...\n", .{domain});
+                const ips = doh.resolveDomain(init.io, arena, domain, probe_out) catch |err| {
+                    try sections.append(arena, .{
+                        .kind = .ranking,
+                        .preset = domain,
+                        .source = "doh",
+                        .status = "failed",
+                        .scanned_at = now,
+                        .note = if (err == error.NoAnswers) "no A records from any resolver" else @errorName(err),
+                    });
+                    continue;
+                };
+                const results = prober.run(init.io, arena, ips, domain, @min(concurrency, 32), probe_out) catch |err| {
+                    try sections.append(arena, .{
+                        .kind = .ranking,
+                        .preset = domain,
+                        .source = "doh",
+                        .status = "failed",
+                        .scanned_at = now,
+                        .note = try std.fmt.allocPrint(arena, "probe failed ({s})", .{@errorName(err)}),
+                    });
+                    continue;
+                };
+                // Cached under domain:<name> so a later info/apply pass can
+                // replay it once Milestone 3 lands.
+                const key = try std.fmt.allocPrint(arena, "domain:{s}", .{domain});
+                if (!no_cache) saveScan(init, arena, key, results);
+                try sections.append(arena, .{
+                    .kind = .ranking,
+                    .preset = domain,
+                    .source = "doh",
+                    .scanned_at = now,
+                    .probed = ips.len,
+                    .rows = try rowsFromScan(arena, results),
+                });
+            }
+            try sections.append(arena, .{ .kind = .status, .phase = "test", .outcome = "measured" });
+            try render(mode, arena, out, sections.items, now);
+        },
         .apply, .check => {
             if (config != null) {
                 std.debug.print("spinip: --config arrives with Milestone 3; use --preset meanwhile\n", .{});
                 std.process.exit(1);
             }
 
-            if (n_domains > 0) {
-                std.debug.print(
-                    "spinip: discovering candidates for a bare domain arrives with Milestone 3 (DoH aggregation);\nuse --preset <name> meanwhile\n",
-                    .{},
-                );
-                std.process.exit(1);
-            }
-            const targets = targetsFor(arena, preset);
+            const targets = targetsFor(arena, presets_buf[0..n_presets]);
 
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
@@ -333,21 +409,57 @@ pub fn main(init: std.process.Init) !void {
 
 const Scan = struct { probed: usize, results: []prober.Result };
 
-/// The presets a run covers: one when --preset names it, the whole table
-/// otherwise. Unknown names exit 2.
-fn targetsFor(arena: std.mem.Allocator, preset: ?[]const u8) []const *const cidr.Preset {
-    if (preset) |p| {
-        const def = cidr.findPreset(p) orelse {
-            std.debug.print("spinip: unknown preset '{s}' (cloudflare | fastly | cloudfront | bunny)\n", .{p});
-            std.process.exit(2);
-        };
-        const one = arena.alloc(*const cidr.Preset, 1) catch @panic("oom");
-        one[0] = def;
-        return one;
+/// The presets a run covers: the named ones in table order, or the whole
+/// table. Names are validated at parse time.
+fn targetsFor(arena: std.mem.Allocator, names: []const []const u8) []const *const cidr.Preset {
+    if (names.len == 0) {
+        const all = arena.alloc(*const cidr.Preset, cidr.presets.len) catch @panic("oom");
+        for (&cidr.presets, all) |*pr, *slot| slot.* = pr;
+        return all;
     }
-    const all = arena.alloc(*const cidr.Preset, cidr.presets.len) catch @panic("oom");
-    for (&cidr.presets, all) |*pr, *slot| slot.* = pr;
-    return all;
+    var out: std.ArrayList(*const cidr.Preset) = .empty;
+    for (&cidr.presets) |*pr| {
+        for (names) |nm| {
+            if (std.mem.eql(u8, pr.name, nm)) {
+                out.append(arena, pr) catch @panic("oom");
+                break;
+            }
+        }
+    }
+    return out.items;
+}
+
+const Positional = enum { preset, domain, invalid };
+
+/// Bare arguments are either known preset names or domains (anything with a
+/// dot after scheme/path stripping). Preset names never contain a dot, so
+/// the split is unambiguous.
+fn classifyPositional(arg: []const u8) Positional {
+    if (cidr.findPreset(arg) != null) return .preset;
+    if (std.mem.indexOfScalar(u8, stripToDomain(arg), '.') != null) return .domain;
+    return .invalid;
+}
+
+/// `https://github.com/org/repo` → `github.com`, so URLs paste cleanly.
+fn stripToDomain(arg: []const u8) []const u8 {
+    var s = arg;
+    if (std.mem.startsWith(u8, s, "https://")) {
+        s = s["https://".len..];
+    } else if (std.mem.startsWith(u8, s, "http://")) {
+        s = s["http://".len..];
+    }
+    if (std.mem.indexOfScalar(u8, s, '/')) |slash| s = s[0..slash];
+    return s;
+}
+
+fn addPreset(buf: *[8][]const u8, n: *usize, name: []const u8) void {
+    for (buf[0..n.*]) |p| {
+        if (std.mem.eql(u8, p, name)) return;
+    }
+    if (n.* < buf.len) {
+        buf[n.*] = name;
+        n.* += 1;
+    }
 }
 
 fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, concurrency: u16, out: *Io.Writer) !Scan {
@@ -615,6 +727,8 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                     } else {
                         try out.print("no spinip block in {s}\n", .{atomic.hosts_path});
                     }
+                } else if (std.mem.eql(u8, s.phase, "test")) {
+                    try out.print("\x1b[32m✔\x1b[0m test — measured live, nothing written\n", .{});
                 } else {
                     try out.print("⚠ nothing verified — {s} untouched\n", .{atomic.hosts_path});
                 }
@@ -634,6 +748,7 @@ fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
                 if (s.status.len > 0) try out.print("status: {s}\n", .{s.status});
                 if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
                 if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
+                if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
                 try out.writeAll("---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n");
                 for (s.rows) |r| {
                     try out.print("{d}\t{s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
@@ -642,6 +757,7 @@ fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
             .hosts => {
                 try out.print("phase: {s}\n", .{s.phase});
                 try out.print("outcome: {s}\n", .{s.outcome});
+                if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
                 try out.writeAll("---\nowner\tip\thost\n");
                 for (s.pins) |p| {
                     try out.print("{s}\t{s}\t{s}\n", .{ p.owner, p.ip, p.host });
@@ -650,6 +766,7 @@ fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
             .status => {
                 try out.print("phase: {s}\n", .{s.phase});
                 try out.print("outcome: {s}\n", .{s.outcome});
+                if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
                 try out.writeAll("---\n");
             },
         }
@@ -679,6 +796,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                 if (s.status.len > 0) try out.print("status: {s}\n", .{try ymlQuote(arena, s.status)});
                 if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
                 if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
+                if (s.note.len > 0) try out.print("note: {s}\n", .{try ymlQuote(arena, s.note)});
                 if (s.rows.len == 0) {
                     try out.writeAll("rows: []\n");
                 } else {
@@ -693,6 +811,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
             .hosts => {
                 try out.print("phase: {s}\n", .{try ymlQuote(arena, s.phase)});
                 try out.print("outcome: {s}\n", .{try ymlQuote(arena, s.outcome)});
+                if (s.note.len > 0) try out.print("note: {s}\n", .{try ymlQuote(arena, s.note)});
                 if (s.pins.len == 0) {
                     try out.writeAll("pins: []\n");
                 } else {
@@ -707,6 +826,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
             .status => {
                 try out.print("phase: {s}\n", .{try ymlQuote(arena, s.phase)});
                 try out.print("outcome: {s}\n", .{try ymlQuote(arena, s.outcome)});
+                if (s.note.len > 0) try out.print("note: {s}\n", .{try ymlQuote(arena, s.note)});
             },
         }
     }
@@ -732,6 +852,7 @@ fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Secti
                     .status = if (s.status.len > 0) s.status else @as(?[]const u8, null),
                     .scanned_at = if (s.scanned_at > 0) s.scanned_at else @as(?i64, null),
                     .probed = if (s.probed > 0) s.probed else @as(?usize, null),
+                    .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
                     .rows = rows,
                 }, opts, out);
             },
@@ -741,6 +862,7 @@ fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Secti
                 try std.json.Stringify.value(.{
                     .phase = s.phase,
                     .outcome = s.outcome,
+                    .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
                     .pins = pins,
                 }, opts, out);
             },
@@ -748,6 +870,7 @@ fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Secti
                 try std.json.Stringify.value(.{
                     .phase = s.phase,
                     .outcome = s.outcome,
+                    .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
                 }, opts, out);
             },
         }
@@ -766,6 +889,16 @@ fn valueOf(args: []const []const u8, i: *usize, flag: []const u8) ![]const u8 {
 
 test "version is semver-shaped" {
     try std.testing.expect(std.mem.indexOfScalar(u8, version, '.') != null);
+}
+
+test "bare arguments classify into presets and domains" {
+    try std.testing.expectEqual(Positional.preset, classifyPositional("cloudflare"));
+    try std.testing.expectEqual(Positional.domain, classifyPositional("github.com"));
+    try std.testing.expectEqual(Positional.domain, classifyPositional("https://github.com/edwinjhlee/ai"));
+    try std.testing.expectEqual(Positional.domain, classifyPositional("http://bunny.net/"));
+    try std.testing.expectEqual(Positional.invalid, classifyPositional("run"));
+    try std.testing.expectEqualStrings("github.com", stripToDomain("github.com/org"));
+    try std.testing.expectEqualStrings("github.com", stripToDomain("https://github.com/edwinjhlee"));
 }
 
 const testing = std.testing;
@@ -826,6 +959,7 @@ test {
     _ = @import("atomic.zig");
     _ = @import("cache.zig");
     _ = @import("cidr.zig");
+    _ = @import("doh.zig");
     _ = @import("flush.zig");
     _ = @import("prober.zig");
     _ = @import("service.zig");
