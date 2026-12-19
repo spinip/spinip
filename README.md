@@ -47,6 +47,7 @@ spinip cloudflare            # a preset name as a plain argument — same as --p
 spinip test github.com hf.co # speedtest: resolve domains over DoH, rank their edge IPs
 spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
+spinip -v                    # full table + live scan progress (default: top 3, quiet)
 ```
 
 A bare `spinip` is `info`: an instant replay of the cached rankings, no
@@ -73,12 +74,15 @@ answers does spinip redo the full ~6000-candidate sweep. The first run (or
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
 the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
-datacenter (colo) each IP landed in. Every ranking also carries a **dns
-baseline**: the first answer the DoH resolvers return for the host,
-measured with the same funnel, printed as its own `dns` row so
-pinned-vs-default reads as a direct comparison — DoH bypasses
-`/etc/hosts`, so the baseline stays honest even when the host is already
-pinned.
+datacenter (colo) each IP landed in. The human view shows the top 3 of
+these by default — `--verbose` widens back to the full table and
+narrates the scan; machine modes always carry the complete data. Every
+ranking also carries a **dns baseline**: the first answer the DoH
+resolvers return for the host, measured with the same funnel, printed as
+its own `dns` row so pinned-vs-default reads as a direct comparison —
+DoH bypasses `/etc/hosts`, so the baseline stays honest even when the
+host is already pinned, and a ranking whose baseline went unmeasured
+says so instead of silently dropping the comparison.
 
 Scan results are cached under `~/.local/cache/spinip` for one day; the cache is
 per-key JSON that any later run can print instantly.

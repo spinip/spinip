@@ -29,6 +29,7 @@ const usage =
     \\Options:
     \\  -h, --help                     show this help
     \\  -V, --version                  print version
+    \\  -v, --verbose                  full table (default: top 3) and live scan progress
     \\      --dry-run                  alias of `check`
     \\      --force                    rescan every target now, ignoring the cache
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
@@ -44,6 +45,11 @@ const usage =
     \\the extended TSV. The four flags override auto and are mutually
     \\exclusive. Scan progress goes to stderr unless the human view is on,
     \\so piped output stays parseable.
+    \\
+    \\The human view stays quiet by default: top 3 rows per ranking, no
+    \\scan narration, and anything that did not answer is said so plainly.
+    \\--verbose shows the full table and narrates the scan; machine modes
+    \\always carry the complete data.
     \\
     \\Runs are incremental: the cached best IP is re-verified with a single
     \\handshake; while it stays healthy nothing is rescanned. If it degraded,
@@ -93,6 +99,7 @@ pub fn main(init: std.process.Init) !void {
     var action: Action = .info;
     var force = false;
     var no_cache = false;
+    var verbose = false;
     var presets_buf: [8][]const u8 = undefined;
     var n_presets: usize = 0;
     var config: ?[]const u8 = null;
@@ -112,6 +119,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (is(arg, "-V") or is(arg, "--version")) {
             try out.writeAll("spinip " ++ version ++ "\n");
             return;
+        } else if (is(arg, "-v") or is(arg, "--verbose")) {
+            verbose = true;
         } else if (is(arg, "--dry-run")) {
             action = .check;
         } else if (is(arg, "--force")) {
@@ -216,7 +225,7 @@ pub fn main(init: std.process.Init) !void {
                 .written => "written",
                 .unchanged => "unchanged",
             }, .note = note }};
-            try render(mode, arena, out, &cs, cache.nowSeconds(init.io));
+            try render(mode, verbose, arena, out, &cs, cache.nowSeconds(init.io));
         },
         .info => {
             const targets = targetsFor(arena, presets_buf[0..n_presets]);
@@ -250,7 +259,7 @@ pub fn main(init: std.process.Init) !void {
                     .note = "no cached scan yet · spinip check first",
                 });
             }
-            try render(mode, arena, out, sections.items, cache.nowSeconds(init.io));
+            try render(mode, verbose, arena, out, sections.items, cache.nowSeconds(init.io));
         },
         .host => {
             const pins = atomic.listPins(init.io, arena) catch |err| {
@@ -261,14 +270,16 @@ pub fn main(init: std.process.Init) !void {
                 .{ .kind = .status, .phase = "host", .outcome = "none" }
             else
                 .{ .kind = .hosts, .phase = "host", .outcome = "pinned", .pins = pins }};
-            try render(mode, arena, out, &cs, cache.nowSeconds(init.io));
+            try render(mode, verbose, arena, out, &cs, cache.nowSeconds(init.io));
         },
         .service => try service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out),
         .@"test" => {
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
-            const probe_out = if (human) out else err_out;
+            var discard_buf: [256]u8 = undefined;
+            var discarding: Io.Writer.Discarding = .init(&discard_buf);
+            const probe_out = if (verbose) (if (human) out else err_out) else &discarding.writer;
             const now = cache.nowSeconds(init.io);
 
             var sections: std.ArrayList(Section) = .empty;
@@ -321,7 +332,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             try sections.append(arena, .{ .kind = .status, .phase = "test", .outcome = "measured" });
-            try render(mode, arena, out, sections.items, now);
+            try render(mode, verbose, arena, out, sections.items, now);
         },
         .apply, .check => {
             if (config != null) {
@@ -338,8 +349,11 @@ pub fn main(init: std.process.Init) !void {
             const now = cache.nowSeconds(init.io);
 
             // The tty view narrates to stdout; machine modes keep stdout pure
-            // data and send the scan narration to stderr instead.
-            const probe_out = if (human) out else err_out;
+            // data and send the scan narration to stderr instead. Without
+            // --verbose the narration is dropped entirely — quiet by default.
+            var discard_buf: [256]u8 = undefined;
+            var discarding: Io.Writer.Discarding = .init(&discard_buf);
+            const probe_out = if (verbose) (if (human) out else err_out) else &discarding.writer;
 
             var sections: std.ArrayList(Section) = .empty;
             var pins: std.ArrayList(atomic.Entry) = .empty;
@@ -355,7 +369,7 @@ pub fn main(init: std.process.Init) !void {
                     entry = cache.loadAny(init.io, arena, home_dir.?, key) catch null;
                 }
                 if (entry) |e| {
-                    if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections)) |best| {
+                    if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out)) |best| {
                         try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
                         continue;
                     }
@@ -421,7 +435,7 @@ pub fn main(init: std.process.Init) !void {
                 }, .pins = pins.items, .note = note });
             }
 
-            try render(mode, arena, out, sections.items, now);
+            try render(mode, verbose, arena, out, sections.items, now);
         },
     }
 }
@@ -501,10 +515,23 @@ fn revalidatePreset(
     arena: std.mem.Allocator,
     home_dir: Io.Dir,
     def: *const cidr.Preset,
-    entry: cache.Entry,
+    entry_in: cache.Entry,
     sections: *std.ArrayList(Section),
+    probe_out: *Io.Writer,
 ) !?cache.ProbeResult {
+    var entry = entry_in;
     if (entry.results.len == 0) return null;
+    // A cache written before baselines existed (or whose baseline never
+    // measured) self-heals here: one DoH lookup plus one probe, far short
+    // of a rescan — otherwise the comparison would wait for a --force.
+    if (entry.baseline == null) {
+        if (measureBaseline(init, arena, def.host, probe_out)) |b| {
+            entry.baseline = toCacheResult(arena, b);
+            cache.save(init.io, arena, home_dir, entry) catch |err| {
+                std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
+            };
+        }
+    }
     const baseline = entry.results[0].tls_ms;
     if (!(baseline > 0)) return null;
     const limit = baseline * prober.degrade_tolerance;
@@ -721,12 +748,12 @@ fn rowsFromCache(arena: std.mem.Allocator, results: []const cache.ProbeResult) !
     return rows;
 }
 
-fn render(mode: Mode, arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section, now: i64) !void {
+fn render(mode: Mode, verbose: bool, arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section, now: i64) !void {
     switch (mode) {
         .tsv => try renderTsv(out, sections),
         .yml => try renderYml(arena, out, sections),
         .json => try renderJson(arena, out, sections),
-        .tty => try renderTty(arena, out, sections, now),
+        .tty => try renderTty(arena, out, sections, now, verbose),
     }
 }
 
@@ -739,8 +766,9 @@ fn ageShort(arena: std.mem.Allocator, at: i64, now: i64) ![]const u8 {
 }
 
 /// The tty view renders the same section structure as the machine modes —
-/// extra spacing, highlight and alignment, never different data.
-fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section, now: i64) !void {
+/// extra spacing, highlight and alignment, never different data. Quiet by
+/// default: top 3 rows, no narration; --verbose widens the table back out.
+fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section, now: i64, verbose: bool) !void {
     for (sections) |s| {
         try out.writeAll("\n");
         switch (s.kind) {
@@ -765,8 +793,12 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                 if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
                 if (s.rows.len > 0) {
                     try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
-                    for (s.rows) |r| {
+                    const shown = if (verbose) s.rows.len else @min(3, s.rows.len);
+                    for (s.rows[0..shown]) |r| {
                         try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
+                    }
+                    if (!verbose and s.rows.len > shown) {
+                        try out.print("  \x1b[2m… {d} more rows · --verbose for the full table\x1b[0m\n", .{s.rows.len - shown});
                     }
                     if (s.baseline) |b| {
                         try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
@@ -803,6 +835,10 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                             if (bw_part) |p| try out.print(" · {s}", .{p});
                             try out.writeAll("\x1b[0m\n");
                         }
+                    } else {
+                        // No baseline is itself information: say it instead of
+                        // silently dropping the comparison.
+                        try out.writeAll("  \x1b[33m⚠ dns default unavailable · no comparison\x1b[0m\n");
                     }
                 } else {
                     try out.writeAll("  \x1b[2m(no ranked results)\x1b[0m\n");
