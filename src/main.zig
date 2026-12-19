@@ -390,10 +390,12 @@ pub fn main(init: std.process.Init) !void {
                 }
                 for (&cidr.presets, 0..) |*p, pi| {
                     if (on_flags[pi]) {
-                        if (onFromSlots[pi] == null and !on_cached[pi]) {
-                            try probe_out.print("spinip: {s} serves {s} — this round's dns answer lands there\n", .{ p.name, domain });
-                        } else if (onFromSlots[pi] == null) {
+                        if (onFromSlots[pi] orelse false) {
+                            // Probed true — already said by `on`, no line needed.
+                        } else if (onFromSlots[pi] == null and on_cached[pi]) {
                             try probe_out.print("spinip: {s} served {s} in an earlier round — remembered from cache\n", .{ p.name, domain });
+                        } else {
+                            try probe_out.print("spinip: {s} serves {s} — this round's dns answer lands there\n", .{ p.name, domain });
                         }
                     } else if (onFromSlots[pi]) |serves| {
                         if (!serves) try probe_out.print("spinip: {s}: no probed edge serves {s}\n", .{ p.name, domain });

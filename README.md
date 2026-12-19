@@ -66,13 +66,14 @@ It also answers **how many CDNs this site is on**: each preset's
 known-good edges get one handshake with the domain's own SNI, and the
 verdict — real answer, or the CDN's own unknown-domain page / a
 certificate that does not cover the domain — builds the `on` list
-(`on cloudflare + fastly`). DNS rotation hands out one pool per round
-(that is what the `via` line and the `cname →` chain show), but the
-membership answer is probed directly and **unions across runs** in the
-per-domain cache, so running `test` a few times converges on the full
-CDN set even for multi-CDN domains. It is read-only and never touches
-`/etc/hosts`; typing a bare domain without a verb (`spinip github.com`)
-routes into it.
+(`on cloudflare + fastly`). Multi-CDN domains steer per client region, so
+the resolvers are also asked with **EDNS-client-subnet hints** for other
+regions — one run sees every branch the steering offers (jsdelivr lands
+on Fastly from a China subnet, Cloudflare from US/Japan). The membership
+answer additionally **unions across runs** in the per-domain cache, so a
+branch one run missed still shows up later. It is read-only and never
+touches `/etc/hosts`; typing a bare domain without a verb
+(`spinip github.com`) routes into it.
 
 Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is
