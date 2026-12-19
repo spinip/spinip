@@ -1053,7 +1053,10 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                         }
                         if (tls_part != null or bw_part != null) {
                             const color = if (winning) "\x1b[1m\x1b[32m" else "\x1b[1m\x1b[33m";
-                            try out.print("  {s}⚡ pinned vs dns default", .{color});
+                            // A preset ranking's rank 1 is the pinned IP; a
+                            // domain test pins nothing, so say "best".
+                            const subject = if (s.is_domain) "best" else "pinned";
+                            try out.print("  {s}⚡ {s} vs dns default", .{ color, subject });
                             if (tls_part) |p| try out.print(" · {s}", .{p});
                             if (bw_part) |p| try out.print(" · {s}", .{p});
                             try out.writeAll("\x1b[0m\n");
