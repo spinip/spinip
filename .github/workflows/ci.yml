@@ -27,7 +27,8 @@ jobs:
         run: |
           case "${RUNNER_OS}" in
             Linux) plat="x86_64-linux" ;;
-            macOS) plat="$(uname -m)-macos" ;;
+            # uname -m says arm64 on Apple Silicon; Zig names it aarch64.
+            macOS) plat="$(uname -m | sed 's/^arm64$/aarch64/')-macos" ;;
           esac
           url="https://ziglang.org/download/${ZIG_VERSION}/zig-${plat}-${ZIG_VERSION}.tar.xz"
           sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"${plat}\".shasum")"
