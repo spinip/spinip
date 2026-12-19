@@ -23,7 +23,7 @@ const usage =
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
-    \\  spinip <preset>...           same as --preset: cloudflare | fastly | cloudfront | bunny
+    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny
     \\  spinip [options] <domain>... shorthand for `spinip test <domain>...`
     \\
     \\Options:
@@ -116,11 +116,11 @@ pub fn main(init: std.process.Init) !void {
             no_cache = true;
         } else if (is(arg, "--preset")) {
             const v = try valueOf(args, &i, "--preset");
-            if (cidr.findPreset(v) == null) {
-                std.debug.print("spinip: unknown preset '{s}' (cloudflare | fastly | cloudfront | bunny)\n", .{v});
+            const def = cidr.findPreset(v) orelse {
+                std.debug.print("spinip: unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny)\n", .{v});
                 std.process.exit(2);
-            }
-            addPreset(&presets_buf, &n_presets, v);
+            };
+            addPreset(&presets_buf, &n_presets, def.name);
         } else if (is(arg, "--config")) {
             config = try valueOf(args, &i, "--config");
         } else if (is(arg, "--concurrency")) {
@@ -169,13 +169,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (n_domains < domains.len) {
             switch (classifyPositional(arg)) {
                 // Preset names read as plain arguments: `spinip check cloudflare`.
-                .preset => addPreset(&presets_buf, &n_presets, arg),
+                .preset => addPreset(&presets_buf, &n_presets, cidr.findPreset(arg).?.name),
                 .domain => {
                     domains[n_domains] = stripToDomain(arg);
                     n_domains += 1;
                 },
                 .invalid => {
-                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | fastly | cloudfront | bunny) nor a domain\n", .{arg});
+                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny) nor a domain\n", .{arg});
                     std.process.exit(2);
                 },
             }
@@ -893,6 +893,8 @@ test "version is semver-shaped" {
 
 test "bare arguments classify into presets and domains" {
     try std.testing.expectEqual(Positional.preset, classifyPositional("cloudflare"));
+    try std.testing.expectEqual(Positional.preset, classifyPositional("cf"));
+    try std.testing.expectEqualStrings("cloudflare", cidr.findPreset("cf").?.name);
     try std.testing.expectEqual(Positional.domain, classifyPositional("github.com"));
     try std.testing.expectEqual(Positional.domain, classifyPositional("https://github.com/edwinjhlee/ai"));
     try std.testing.expectEqual(Positional.domain, classifyPositional("http://bunny.net/"));

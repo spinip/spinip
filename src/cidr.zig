@@ -386,7 +386,16 @@ pub const presets = [_]Preset{
     },
 };
 
+/// Input aliases: accepted everywhere a preset name is (flag or positional),
+/// but sections, pins and the cache always carry the canonical name.
+const preset_aliases = [_]struct { alias: []const u8, canonical: []const u8 }{
+    .{ .alias = "cf", .canonical = "cloudflare" },
+};
+
 pub fn findPreset(name: []const u8) ?*const Preset {
+    for (preset_aliases) |a| {
+        if (std.mem.eql(u8, a.alias, name)) return findPreset(a.canonical);
+    }
     for (&presets) |*p| {
         if (std.mem.eql(u8, p.name, name)) return p;
     }

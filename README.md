@@ -43,7 +43,7 @@ spinip apply                 # pin the winners into /etc/hosts (the only sudo st
 spinip host                  # show the host table: what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
-spinip cloudflare            # a preset name as a plain argument — same as --preset
+spinip cloudflare            # a preset name as a plain argument — same as --preset (cf works too)
 spinip test github.com hf.co # speedtest: resolve domains over DoH, rank their edge IPs
 spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
