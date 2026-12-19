@@ -219,7 +219,20 @@ fn storeDirect(io: Io, base_dir: Io.Dir, sub_path: []const u8, content: []const 
     var af = try base_dir.createFileAtomic(io, sub_path, .{ .replace = true });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, content);
-    try af.replace(io);
+    af.replace(io) catch |err| switch (err) {
+        // Containers bind-mount /etc/hosts; renaming over the mount is
+        // refused with EBUSY, and the only write a mount accepts is in
+        // place.
+        error.FileBusy => try storeInPlace(io, base_dir, sub_path, content),
+        else => return err,
+    };
+}
+
+fn storeInPlace(io: Io, base_dir: Io.Dir, sub_path: []const u8, content: []const u8) !void {
+    var f = try base_dir.openFile(io, sub_path, .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setLength(io, 0);
+    try f.writeStreamingAll(io, content);
 }
 
 /// Privilege-isolated fallback for root-owned hosts files: one sudo

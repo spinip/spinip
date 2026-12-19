@@ -3,7 +3,7 @@
 > **Speed-pin the fastest edge IPs to your /etc/hosts.**
 > A zero-daemon, blazing-fast Zig CLI to benchmark Anycast / multi-homed endpoints and atomically update /etc/hosts.
 
-![status](https://img.shields.io/badge/status-v0.1.0%20in%20development-orange)
+![release](https://img.shields.io/github/v/release/spinip/spinip)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![zig](https://img.shields.io/badge/zig-0.17.1-f7a41d)
 
@@ -29,9 +29,7 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 curl -fsSL https://spinip.github.io/install.sh | sh
 ```
 
-Installs to `~/.local/bin` (override with `SPINIP_INSTALL_DIR`). Windows: download the `.zip` from [Releases](https://github.com/spinip/spinip/releases) and add it to your `PATH`.
-
-Until `v0.1.0` is tagged, build from source — see below.
+Installs to `~/.local/bin` (override with `SPINIP_INSTALL_DIR`). Windows: download the `.zip` from [Releases](https://github.com/spinip/spinip/releases) and add it to your `PATH`. Every release asset ships with a `.sha256` sidecar; the installer verifies it before installing.
 
 ## Usage
 
@@ -163,7 +161,7 @@ zig build -Doptimize=ReleaseFast -Dtarget=aarch64-macos
 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows
 ```
 
-Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all six targets (macOS / Linux / Windows × amd64 / arm64) via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all six targets (macOS / Linux / Windows × amd64 / arm64) via [`.github/workflows/release.yml`](.github/workflows/release.yml), packages them as `.tar.xz` (`.zip` on Windows) with `.sha256` sidecars, and publishes bilingual release notes from [`changelog/`](changelog/).
 
 ## Roadmap
 
@@ -171,7 +169,7 @@ Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all si
 - [x] M2 — atomic, idempotent hosts refresh + verbs + DNS flush + `service` + output modes
 - [x] M3a — `spinip test <domain>...`: DoH aggregation across public resolvers + ranking
 - [ ] M3b — fast health check, `--config`, pinning bare domains
-- [ ] M4 — v0.1.0 release
+- [x] M4 — v0.1.0 release
 
 ## License
 

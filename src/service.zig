@@ -143,7 +143,7 @@ fn renderTimerUnit(allocator: std.mem.Allocator, interval: u32) ![]u8 {
 fn linux(io: Io, arena: std.mem.Allocator, cmd: Command, home: ?[]const u8, out: *Io.Writer) !void {
     switch (cmd) {
         .start => try linuxStart(io, arena, home, out),
-        .stop => try linuxStop(io, arena, out),
+        .stop => try linuxStop(io, out),
         .restart => {
             try linuxStop(io, out);
             try linuxStart(io, arena, home, out);
@@ -173,8 +173,8 @@ fn linuxStart(io: Io, arena: std.mem.Allocator, home: ?[]const u8, out: *Io.Writ
 
     const script = try std.fmt.allocPrint(
         arena,
-        "cp '{h}/.local/cache/spinip/spinip.service' /etc/systemd/system/spinip.service && cp '{h}/.local/cache/spinip/spinip.timer' /etc/systemd/system/spinip.timer && systemctl daemon-reload && systemctl enable --now spinip.timer",
-        .{ .h = h },
+        "cp '{s}/.local/cache/spinip/spinip.service' /etc/systemd/system/spinip.service && cp '{s}/.local/cache/spinip/spinip.timer' /etc/systemd/system/spinip.timer && systemctl daemon-reload && systemctl enable --now spinip.timer",
+        .{ h, h },
     );
     try sudo.run(io, script, null);
     try out.print("[service] systemd timer installed: spinip.timer every {d} h (journal: journalctl -t spinip)\n", .{interval_secs / 3600});

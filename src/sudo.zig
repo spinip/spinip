@@ -9,8 +9,12 @@ const Io = std.Io;
 pub fn run(io: Io, script: []const u8, stdin_content: ?[]const u8) !void {
     if (comptime @import("builtin").os.tag == .windows) return error.Unsupported;
 
+    // Root (containers, CI) has nothing to escalate — and may not even have
+    // sudo installed.
+    const as_root = std.c.getuid() == 0;
+
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "sudo", "/bin/sh", "-c", script },
+        .argv = if (as_root) &.{ "/bin/sh", "-c", script } else &.{ "sudo", "/bin/sh", "-c", script },
         .stdin = if (stdin_content != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

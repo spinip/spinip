@@ -1,0 +1,74 @@
+name: ci
+
+# The standing quality bar: unit tests on both desktop OSes, then a real
+# runtime smoke of the Linux binary inside a container — the networked
+# environment a laptop cannot always provide. A release is cut from a commit
+# whose ci run is green; the release workflow re-runs the same gate.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          case "${RUNNER_OS}" in
+            Linux) plat="x86_64-linux" ;;
+            macOS) plat="$(uname -m)-macos" ;;
+          esac
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-${plat}-${ZIG_VERSION}.tar.xz"
+          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"${plat}\".shasum")"
+          curl -fsSL "${url}" -o /tmp/zig.tar.xz
+          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-${plat}-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          zig version
+
+      - name: Unit tests
+        run: zig build test --summary all
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"x86_64-linux\".shasum")"
+          curl -fsSL "${url}" -o /tmp/zig.tar.xz
+          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          zig version
+
+      - name: Build Linux binary
+        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu --summary all
+
+      # Real network, real probes, real /etc/hosts (bind-mounted by docker,
+      # so the in-place write path gets exercised on every push too).
+      - name: Runtime smoke in a container
+        run: |
+          docker run --rm -v "$PWD/zig-out/bin:/x:ro" ubuntu:24.04 bash -c '
+            set -e
+            /x/spinip --version
+            timeout 300 /x/spinip check cloudflare --tsv
+            printf "# >>> spinip start >>>\n104.18.42.189 speed.cloudflare.com # spinip:cloudflare\n# <<< spinip end <<<\n" >> /etc/hosts
+            /x/spinip clean
+            /x/spinip clean
+            grep -q spinip /etc/hosts && { echo "spinip block survived clean"; exit 1; } || true
+            echo "container smoke ok"
+          '

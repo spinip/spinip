@@ -96,123 +96,26 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    // Bare `spinip` is `info`: an instant read of the current data. Probing
-    // is `check`, writing hosts is `apply` — both explicit.
-    var action: Action = .info;
-    var force = false;
-    var no_cache = false;
-    var verbosity: Verbosity = .quiet;
-    var presets_buf: [8][]const u8 = undefined;
-    var n_presets: usize = 0;
-    var config: ?[]const u8 = null;
-    var concurrency: u16 = 128;
-    var mode_flag: ?Mode = null;
-    var service_cmd: service.Command = .start;
-
-    var domains: [64][]const u8 = undefined;
-    var n_domains: usize = 0;
-
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg: []const u8 = args[i];
-        if (is(arg, "-h") or is(arg, "--help")) {
-            try out.writeAll(usage);
-            return;
-        } else if (is(arg, "--version")) {
-            try out.writeAll("spinip " ++ version ++ "\n");
-            return;
-        } else if (is(arg, "-v") or is(arg, "--verbose")) {
-            verbosity = .normal;
-        } else if (is(arg, "-V") or is(arg, "--very-verbose")) {
-            verbosity = .full;
-        } else if (is(arg, "--dry-run")) {
-            action = .check;
-        } else if (is(arg, "--force")) {
-            force = true;
-        } else if (is(arg, "--no-cache")) {
-            no_cache = true;
-        } else if (is(arg, "--preset")) {
-            const v = try valueOf(args, &i, "--preset");
-            const def = cidr.findPreset(v) orelse {
-                std.debug.print("spinip: unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd)\n", .{v});
-                std.process.exit(2);
-            };
-            addPreset(&presets_buf, &n_presets, def.name);
-        } else if (is(arg, "--config")) {
-            config = try valueOf(args, &i, "--config");
-        } else if (is(arg, "--concurrency")) {
-            const v = try valueOf(args, &i, "--concurrency");
-            concurrency = std.fmt.parseInt(u16, v, 10) catch {
-                std.debug.print("spinip: --concurrency expects a number\n", .{});
-                std.process.exit(2);
-            };
-        } else if (is(arg, "--tsv")) {
-            setMode(&mode_flag, .tsv, arg);
-        } else if (is(arg, "--tty")) {
-            setMode(&mode_flag, .tty, arg);
-        } else if (is(arg, "--yml")) {
-            setMode(&mode_flag, .yml, arg);
-        } else if (is(arg, "--json")) {
-            setMode(&mode_flag, .json, arg);
-        } else if (is(arg, "apply") and n_domains == 0) {
-            action = .apply;
-        } else if (is(arg, "check") and n_domains == 0) {
-            action = .check;
-        } else if (is(arg, "test") and n_domains == 0) {
-            action = .@"test";
-        } else if (is(arg, "info") and n_domains == 0) {
-            action = .info;
-        } else if (is(arg, "host") and n_domains == 0) {
-            action = .host;
-        } else if (is(arg, "clean") and n_domains == 0) {
-            action = .clean;
-        } else if (is(arg, "service") and n_domains == 0) {
-            const sub = try valueOf(args, &i, "service");
-            if (is(sub, "start")) {
-                service_cmd = .start;
-            } else if (is(sub, "stop")) {
-                service_cmd = .stop;
-            } else if (is(sub, "restart")) {
-                service_cmd = .restart;
-            } else {
-                std.debug.print("spinip: unknown service command '{s}' (start | stop | restart)\n", .{sub});
-                std.process.exit(2);
-            }
-            action = .service;
-        } else if (arg.len > 0 and arg[0] == '-') {
-            std.debug.print("spinip: unknown option: {s}\n\n", .{arg});
-            std.debug.print("{s}", .{usage});
-            std.process.exit(2);
-        } else if (n_domains < domains.len) {
-            switch (classifyPositional(arg)) {
-                // Preset names read as plain arguments: `spinip check cloudflare`.
-                .preset => addPreset(&presets_buf, &n_presets, cidr.findPreset(arg).?.name),
-                .domain => {
-                    domains[n_domains] = stripToDomain(arg);
-                    n_domains += 1;
-                },
-                .invalid => {
-                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd) nor a domain\n", .{arg});
-                    std.process.exit(2);
-                },
-            }
-        }
+    var parsed = try parseArgs(args, err_out);
+    if (!parsed.ok) std.process.exit(2);
+    if (parsed.help) {
+        try out.writeAll(usage);
+        return;
+    }
+    if (parsed.version) {
+        try out.writeAll("spinip " ++ version ++ "\n");
+        return;
     }
 
-    // A named domain is an explicit ask for live numbers, so it routes the
-    // read-only verbs into the speedtest. apply still refuses — pinning a
-    // bare domain arrives with Milestone 3.
-    if (n_domains > 0) {
-        if (action == .info or action == .check) action = .@"test";
-        if (action == .apply) {
-            std.debug.print("spinip: pinning a bare domain arrives with Milestone 3 — `spinip test <domain>` meanwhile\n", .{});
-            std.process.exit(1);
-        }
-    }
-    if (action == .@"test" and n_domains == 0) {
-        std.debug.print("spinip: test needs at least one domain, e.g. `spinip test github.com`\n", .{});
-        std.process.exit(2);
-    }
+    const action = parsed.action;
+    const force = parsed.force;
+    const no_cache = parsed.no_cache;
+    const verbosity = parsed.verbosity;
+    const config = parsed.config;
+    const concurrency = parsed.concurrency;
+    const mode_flag = parsed.mode_flag;
+    const service_cmd = parsed.service_cmd;
+    const domains = parsed.domainSlice();
 
     const mode: Mode = mode_flag orelse if (Io.File.stdout().isTty(init.io) catch false) .tty else .tsv;
     const human = mode == .tty;
@@ -233,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
             try emitter.done();
         },
         .info => {
-            const targets = targetsFor(arena, presets_buf[0..n_presets]);
+            const targets = targetsFor(arena, parsed.presetSlice());
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
@@ -290,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
             const now = cache.nowSeconds(init.io);
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
 
-            for (domains[0..n_domains]) |domain| {
+            for (domains) |domain| {
                 try probe_out.print("spinip: resolving {s} over DoH...\n", .{domain});
                 const res = doh.resolveDomain(init.io, arena, domain, probe_out) catch |err| {
                     try emitter.emit(.{
@@ -442,7 +345,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
 
-            const targets = targetsFor(arena, presets_buf[0..n_presets]);
+            const targets = targetsFor(arena, parsed.presetSlice());
 
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
@@ -600,6 +503,150 @@ fn addPreset(buf: *[8][]const u8, n: *usize, name: []const u8) void {
         buf[n.*] = name;
         n.* += 1;
     }
+}
+
+/// The argv contract as data: how flags, verbs, presets and domains combine
+/// is decided here and pinned by unit tests — the surface most easily
+/// broken by well-meant small changes.
+const Parsed = struct {
+    action: Action = .info,
+    action_explicit: bool = false,
+    force: bool = false,
+    dry_run: bool = false,
+    no_cache: bool = false,
+    verbosity: Verbosity = .quiet,
+    presets: [8][]const u8 = undefined,
+    n_presets: usize = 0,
+    config: ?[]const u8 = null,
+    concurrency: u16 = 128,
+    mode_flag: ?Mode = null,
+    service_cmd: service.Command = .start,
+    domains: [64][]const u8 = undefined,
+    n_domains: usize = 0,
+    help: bool = false,
+    version: bool = false,
+    /// false = rejected; the reason is already on the error writer.
+    ok: bool = true,
+
+    fn presetSlice(p: *const Parsed) []const []const u8 {
+        return p.presets[0..p.n_presets];
+    }
+
+    fn domainSlice(p: *const Parsed) []const []const u8 {
+        return p.domains[0..p.n_domains];
+    }
+};
+
+/// `spinip` with no verb is `info`: an instant read of the current data.
+/// Probing is `check`, writing hosts is `apply` — both explicit.
+fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
+    var p: Parsed = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (is(arg, "-h") or is(arg, "--help")) {
+            p.help = true;
+            return p;
+        } else if (is(arg, "--version")) {
+            p.version = true;
+            return p;
+        } else if (is(arg, "-v") or is(arg, "--verbose")) {
+            p.verbosity = .normal;
+        } else if (is(arg, "-V") or is(arg, "--very-verbose")) {
+            p.verbosity = .full;
+        } else if (is(arg, "--dry-run")) {
+            p.dry_run = true;
+        } else if (is(arg, "--force")) {
+            p.force = true;
+        } else if (is(arg, "--no-cache")) {
+            p.no_cache = true;
+        } else if (is(arg, "--preset")) {
+            const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --preset\n", .{});
+            const def = cidr.findPreset(v) orelse
+                return missing(errors, &p, "unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd)\n", .{v});
+            addPreset(&p.presets, &p.n_presets, def.name);
+        } else if (is(arg, "--config")) {
+            p.config = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --config\n", .{});
+        } else if (is(arg, "--concurrency")) {
+            const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --concurrency\n", .{});
+            p.concurrency = std.fmt.parseInt(u16, v, 10) catch
+                return missing(errors, &p, "--concurrency expects a number\n", .{});
+        } else if (is(arg, "--tsv") or is(arg, "--tty") or is(arg, "--yml") or is(arg, "--json")) {
+            if (p.mode_flag != null)
+                return missing(errors, &p, "{s} conflicts with an earlier output flag (--tsv | --tty | --yml | --json)\n", .{arg});
+            p.mode_flag = if (is(arg, "--tsv")) .tsv else if (is(arg, "--tty")) .tty else if (is(arg, "--yml")) .yml else .json;
+        } else if (is(arg, "apply") and p.n_domains == 0) {
+            p.action = .apply;
+            p.action_explicit = true;
+        } else if (is(arg, "check") and p.n_domains == 0) {
+            p.action = .check;
+            p.action_explicit = true;
+        } else if (is(arg, "test") and p.n_domains == 0) {
+            p.action = .@"test";
+            p.action_explicit = true;
+        } else if (is(arg, "info") and p.n_domains == 0) {
+            p.action = .info;
+            p.action_explicit = true;
+        } else if (is(arg, "host") and p.n_domains == 0) {
+            p.action = .host;
+            p.action_explicit = true;
+        } else if (is(arg, "clean") and p.n_domains == 0) {
+            p.action = .clean;
+            p.action_explicit = true;
+        } else if (is(arg, "service") and p.n_domains == 0) {
+            const sub = valueOf(args, &i) orelse return missing(errors, &p, "missing value for service (start | stop | restart)\n", .{});
+            if (is(sub, "start")) {
+                p.service_cmd = .start;
+            } else if (is(sub, "stop")) {
+                p.service_cmd = .stop;
+            } else if (is(sub, "restart")) {
+                p.service_cmd = .restart;
+            } else {
+                return missing(errors, &p, "unknown service command '{s}' (start | stop | restart)\n", .{sub});
+            }
+            p.action = .service;
+            p.action_explicit = true;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            try errors.print("spinip: unknown option: {s}\n\n", .{arg});
+            try errors.writeAll(usage);
+            p.ok = false;
+            return p;
+        } else if (p.n_domains < p.domains.len) {
+            switch (classifyPositional(arg)) {
+                // Preset names read as plain arguments: `spinip check cloudflare`.
+                .preset => addPreset(&p.presets, &p.n_presets, cidr.findPreset(arg).?.name),
+                .domain => {
+                    p.domains[p.n_domains] = stripToDomain(arg);
+                    p.n_domains += 1;
+                },
+                .invalid => return missing(errors, &p, "'{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd) nor a domain\n", .{arg}),
+            }
+        }
+    }
+
+    // `spinip --force` promises a rescan, but the default verb is info,
+    // which never probes — promote it to check. An explicit verb keeps its
+    // own meaning: `spinip info --force` stays a cache replay, `clean` stays
+    // clean.
+    if ((p.force or p.dry_run) and !p.action_explicit) p.action = .check;
+
+    // A named domain is an explicit ask for live numbers, so it routes the
+    // read-only verbs into the speedtest. apply still refuses — pinning a
+    // bare domain arrives with Milestone 3.
+    if (p.n_domains > 0) {
+        if (p.action == .info or p.action == .check) p.action = .@"test";
+        if (p.action == .apply)
+            return missing(errors, &p, "pinning a bare domain arrives with Milestone 3 — `spinip test <domain>` meanwhile\n", .{});
+    }
+    if (p.action == .@"test" and p.n_domains == 0)
+        return missing(errors, &p, "test needs at least one domain, e.g. `spinip test github.com`\n", .{});
+    return p;
+}
+
+fn missing(errors: *Io.Writer, p: *Parsed, comptime fmt: []const u8, args: anytype) !Parsed {
+    try errors.print("spinip: " ++ fmt, args);
+    p.ok = false;
+    return p.*;
 }
 
 const MembershipShared = struct {
@@ -909,14 +956,6 @@ const Section = struct {
     /// One-line story for the tty view (why this section looks like it does).
     note: []const u8 = "",
 };
-
-fn setMode(current: *?Mode, m: Mode, flag: []const u8) void {
-    if (current.* != null) {
-        std.debug.print("spinip: {s} conflicts with an earlier output flag (--tsv | --tty | --yml | --json)\n", .{flag});
-        std.process.exit(2);
-    }
-    current.* = m;
-}
 
 fn rowsFromScan(arena: std.mem.Allocator, results: []const prober.Result) ![]Row {
     const rows = try arena.alloc(Row, results.len);
@@ -1409,12 +1448,9 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
     }
 }
 
-fn valueOf(args: []const []const u8, i: *usize, flag: []const u8) ![]const u8 {
+fn valueOf(args: []const []const u8, i: *usize) ?[]const u8 {
     i.* += 1;
-    if (i.* >= args.len) {
-        std.debug.print("spinip: missing value for {s}\n", .{flag});
-        std.process.exit(2);
-    }
+    if (i.* >= args.len) return null;
     return args[i.*];
 }
 
@@ -1432,6 +1468,98 @@ test "bare arguments classify into presets and domains" {
     try std.testing.expectEqual(Positional.invalid, classifyPositional("run"));
     try std.testing.expectEqualStrings("github.com", stripToDomain("github.com/org"));
     try std.testing.expectEqualStrings("github.com", stripToDomain("https://github.com/edwinjhlee"));
+}
+
+fn parseOk(args: []const []const u8) !Parsed {
+    var discard_buf: [256]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    return parseArgs(args, &discarding.writer);
+}
+
+fn parseReject(allocator: std.mem.Allocator, args: []const []const u8, needle: []const u8) !void {
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
+    const p = try parseArgs(args, &buf.writer);
+    try std.testing.expect(!p.ok);
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), needle) != null);
+}
+
+test "no verb is info; --force promotes it to a live check" {
+    const p0 = try parseOk(&.{"spinip"});
+    try std.testing.expect(p0.ok);
+    try std.testing.expectEqual(Action.info, p0.action);
+    try std.testing.expect(!p0.force);
+
+    const p1 = try parseOk(&.{ "spinip", "--force" });
+    try std.testing.expect(p1.ok);
+    try std.testing.expectEqual(Action.check, p1.action);
+
+    const p2 = try parseOk(&.{ "spinip", "--force", "cloudflare" });
+    try std.testing.expectEqual(Action.check, p2.action);
+    try std.testing.expectEqual(@as(usize, 1), p2.n_presets);
+    try std.testing.expectEqualStrings("cloudflare", p2.presets[0]);
+
+    const p3 = try parseOk(&.{ "spinip", "--force", "afd" });
+    try std.testing.expectEqualStrings("frontdoor", p3.presets[0]);
+
+    const p4 = try parseOk(&.{ "spinip", "--dry-run" });
+    try std.testing.expectEqual(Action.check, p4.action);
+}
+
+test "an explicit verb keeps its meaning next to --force" {
+    const p1 = try parseOk(&.{ "spinip", "info", "--force" });
+    try std.testing.expectEqual(Action.info, p1.action);
+    try std.testing.expect(p1.force);
+
+    const p2 = try parseOk(&.{ "spinip", "clean", "--force" });
+    try std.testing.expectEqual(Action.clean, p2.action);
+
+    const p3 = try parseOk(&.{ "spinip", "host" });
+    try std.testing.expectEqual(Action.host, p3.action);
+}
+
+test "a bare domain routes into the speedtest; apply with a domain refuses" {
+    const p1 = try parseOk(&.{ "spinip", "github.com" });
+    try std.testing.expectEqual(Action.@"test", p1.action);
+    try std.testing.expectEqual(@as(usize, 1), p1.n_domains);
+
+    const p2 = try parseOk(&.{ "spinip", "test", "github.com", "https://hf.co/x" });
+    try std.testing.expectEqual(Action.@"test", p2.action);
+    try std.testing.expectEqual(@as(usize, 2), p2.n_domains);
+    try std.testing.expectEqualStrings("hf.co", p2.domains[1]);
+
+    try parseReject(std.testing.allocator, &.{ "spinip", "apply", "github.com" }, "Milestone 3");
+}
+
+test "verbs, presets and flags parse together" {
+    const p1 = try parseOk(&.{ "spinip", "service", "stop" });
+    try std.testing.expectEqual(Action.service, p1.action);
+    try std.testing.expectEqual(service.Command.stop, p1.service_cmd);
+
+    const p2 = try parseOk(&.{ "spinip", "check", "cf", "--preset", "fastly", "--concurrency", "64", "--json" });
+    try std.testing.expectEqual(Action.check, p2.action);
+    try std.testing.expectEqual(@as(usize, 2), p2.n_presets);
+    try std.testing.expectEqualStrings("cloudflare", p2.presets[0]);
+    try std.testing.expectEqualStrings("fastly", p2.presets[1]);
+    try std.testing.expectEqual(@as(u16, 64), p2.concurrency);
+    try std.testing.expectEqual(Mode.json, p2.mode_flag.?);
+
+    const p3 = try parseOk(&.{ "spinip", "-V", "--no-cache", "cloudflare", "cloudflare" });
+    try std.testing.expectEqual(Verbosity.full, p3.verbosity);
+    try std.testing.expect(p3.no_cache);
+    try std.testing.expectEqual(@as(usize, 1), p3.n_presets);
+}
+
+test "malformed command lines are rejected with a reason" {
+    const a = std.testing.allocator;
+    try parseReject(a, &.{ "spinip", "--tsv", "--json" }, "conflicts with an earlier output flag");
+    try parseReject(a, &.{ "spinip", "test" }, "test needs at least one domain");
+    try parseReject(a, &.{ "spinip", "service", "explode" }, "unknown service command");
+    try parseReject(a, &.{ "spinip", "--preset" }, "missing value for --preset");
+    try parseReject(a, &.{ "spinip", "--preset", "akamai" }, "unknown preset 'akamai'");
+    try parseReject(a, &.{ "spinip", "--concurrency", "fast" }, "expects a number");
+    try parseReject(a, &.{ "spinip", "--wat" }, "unknown option");
+    try parseReject(a, &.{ "spinip", "run" }, "neither a preset");
 }
 
 const testing = std.testing;

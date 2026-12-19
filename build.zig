@@ -10,6 +10,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            // ReleaseFast still embeds DWARF by default, which alone turns a
+            // ~1.5 MB binary into ~10 MB; the tarball ships code, not debug info.
+            .strip = optimize != .debug,
         }),
     });
     b.installArtifact(exe);

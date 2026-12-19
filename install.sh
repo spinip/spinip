@@ -11,6 +11,9 @@ err() { printf 'spinip: error: %s\n' "$*" >&2; exit 1; }
 
 command -v curl >/dev/null 2>&1 || err "curl is required"
 command -v tar >/dev/null 2>&1 || err "tar is required"
+# GNU tar shells out to the xz binary; bsdtar (macOS) has lzma built in.
+[ "$(uname -s)" = "Linux" ] && ! command -v xz >/dev/null 2>&1 \
+  && err "xz is required to extract the .tar.xz release (apt: xz-utils / apk: xz / dnf: xz)"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -35,23 +38,23 @@ VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=5"
 VERSION="${VERSION#v}"
 
 BASE="spinip-${VERSION}-${TARGET}"
-URL="https://github.com/${REPO}/releases/download/v${VERSION}/${BASE}.tar.gz"
+URL="https://github.com/${REPO}/releases/download/v${VERSION}/${BASE}.tar.xz"
 SHA_URL="${URL}.sha256"
 
 TMPDIR_INSTALL="$(mktemp -d)"
 cleanup() { rm -rf "$TMPDIR_INSTALL"; }
 trap cleanup EXIT INT TERM
 
-log "downloading ${BASE}.tar.gz"
-curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.gz" "$URL"
-curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.gz.sha256" "$SHA_URL"
+log "downloading ${BASE}.tar.xz"
+curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.xz" "$URL"
+curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.xz.sha256" "$SHA_URL"
 
 log "verifying checksum"
-(cd "$TMPDIR_INSTALL" && sed 's/  .*/  '"${BASE}"'.tar.gz/' "${BASE}.tar.gz.sha256" > check.sum && shasum -a 256 -c check.sum 2>/dev/null || sha256sum -c check.sum)
+(cd "$TMPDIR_INSTALL" && sed 's/  .*/  '"${BASE}"'.tar.xz/' "${BASE}.tar.xz.sha256" > check.sum && shasum -a 256 -c check.sum 2>/dev/null || sha256sum -c check.sum)
 
 log "installing to ${INSTALL_DIR}"
 mkdir -p "$INSTALL_DIR"
-tar -xzf "$TMPDIR_INSTALL/${BASE}.tar.gz" -C "$TMPDIR_INSTALL"
+tar -xJf "$TMPDIR_INSTALL/${BASE}.tar.xz" -C "$TMPDIR_INSTALL"
 mv "$TMPDIR_INSTALL/${BASE}/spinip" "$INSTALL_DIR/spinip"
 chmod +x "$INSTALL_DIR/spinip"
 

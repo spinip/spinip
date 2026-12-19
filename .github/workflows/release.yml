@@ -15,7 +15,27 @@ env:
   ZIG_VERSION: "0.17.1"
 
 jobs:
+  # Tests gate the release: a tag whose tests fail builds nothing.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"x86_64-linux\".shasum")"
+          curl -fsSL "${url}" -o /tmp/zig.tar.xz
+          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          zig version
+
+      - name: Unit tests
+        run: zig build test --summary all
+
   build:
+    needs: gate
     name: ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
@@ -60,25 +80,43 @@ jobs:
             sha256sum "${STAGE}.zip" > "${STAGE}.zip.sha256"
           else
             cp zig-out/bin/spinip "${STAGE}/"
-            tar -czf "${STAGE}.tar.gz" "${STAGE}"
-            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+            # Normalize mtimes to the commit timestamp so archive bytes are
+            # reproducible; -J is xz, which halves the binary size vs gzip.
+            EPOCH="$(git log -1 --format=%ct)"
+            find "${STAGE}" -exec touch -m -d "@${EPOCH}" {} +
+            tar -cJf "${STAGE}.tar.xz" "${STAGE}"
+            sha256sum "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
           fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: spinip-${{ matrix.target }}
           path: |
-            spinip-*.tar.gz
-            spinip-*.tar.gz.sha256
+            spinip-*.tar.xz
+            spinip-*.tar.xz.sha256
             spinip-*.zip
             spinip-*.zip.sha256
+
+      # Release body = English changelog, a rule, then the Chinese one;
+      # frontmatter is stripped because GitHub renders it as plain text.
+      - name: Assemble release notes (en + zh)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -eu
+          strip_fm() { awk 'NR==1 && $0=="---" {f=1; next} f && $0=="---" {f=0; next} !f' "$1"; }
+          strip_fm "changelog/${GITHUB_REF_NAME}.md" > release-body.md
+          if [ -f "changelog/${GITHUB_REF_NAME}.cn.md" ]; then
+            printf '\n---\n\n' >> release-body.md
+            strip_fm "changelog/${GITHUB_REF_NAME}.cn.md" >> release-body.md
+          fi
 
       - name: Upload to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-body.md
           files: |
-            spinip-*.tar.gz
-            spinip-*.tar.gz.sha256
+            spinip-*.tar.xz
+            spinip-*.tar.xz.sha256
             spinip-*.zip
             spinip-*.zip.sha256
