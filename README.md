@@ -14,7 +14,7 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
 - **Tiny, dependency-free** — ~95% Zig standard library (`std.net`, `std.crypto.tls`, `std.json`, `std.Thread.Pool`); a single 1–2 MB static binary per platform.
 - **Three sources, one interface** — every IP source implements `IpProvider`:
-  - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny, Gcore)
+  - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny, Gcore, Imperva, CacheFly, Azure Front Door)
   - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
   - **Static** — your own multi-node list from `spinip.json`
 

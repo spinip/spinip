@@ -23,7 +23,7 @@ const usage =
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
-    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny | gcore
+    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd
     \\  spinip [options] <domain>... shorthand for `spinip test <domain>...`
     \\
     \\Options:
@@ -34,7 +34,7 @@ const usage =
     \\      --dry-run                  alias of `check`
     \\      --force                    rescan every target now, ignoring the cache
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
-    \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore
+    \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
     \\      --tsv                      wide TSV: one row per target — preset, top1..3, dns default, on, status
@@ -134,7 +134,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (is(arg, "--preset")) {
             const v = try valueOf(args, &i, "--preset");
             const def = cidr.findPreset(v) orelse {
-                std.debug.print("spinip: unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore)\n", .{v});
+                std.debug.print("spinip: unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd)\n", .{v});
                 std.process.exit(2);
             };
             addPreset(&presets_buf, &n_presets, def.name);
@@ -192,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
                     n_domains += 1;
                 },
                 .invalid => {
-                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore) nor a domain\n", .{arg});
+                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd) nor a domain\n", .{arg});
                     std.process.exit(2);
                 },
             }
