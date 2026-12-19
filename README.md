@@ -11,11 +11,11 @@
 
 CDN front doors are Anycast: the same hostname is served by many edge IPs, and the one your resolver picks is not always the fastest from your network. SpinIP benchmarks candidate IPs with **real traffic** — TCP handshake, then a real TLS handshake with SNI, then an HTTP download — and pins the winners into `/etc/hosts`, atomically and idempotently.
 
-- **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `run` write — a bare `spinip` never escalates.
+- **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
 - **Tiny, dependency-free** — ~95% Zig standard library (`std.net`, `std.crypto.tls`, `std.json`, `std.Thread.Pool`); a single 1–2 MB static binary per platform.
 - **Three sources, one interface** — every IP source implements `IpProvider`:
-  - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny)
-  - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 9.9.9.9, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
+  - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny, Gcore)
+  - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
   - **Static** — your own multi-node list from `spinip.json`
 
 > [!NOTE]
@@ -73,7 +73,12 @@ answers does spinip redo the full ~6000-candidate sweep. The first run (or
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
 the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
-datacenter (colo) each IP landed in.
+datacenter (colo) each IP landed in. Every ranking also carries a **dns
+baseline**: the first answer the DoH resolvers return for the host,
+measured with the same funnel, printed as its own `dns` row so
+pinned-vs-default reads as a direct comparison — DoH bypasses
+`/etc/hosts`, so the baseline stays honest even when the host is already
+pinned.
 
 Scan results are cached under `~/.local/cache/spinip` for one day; the cache is
 per-key JSON that any later run can print instantly.
@@ -104,6 +109,7 @@ preset: cloudflare
 source: cache
 status: ok
 scanned_at: 1797636317
+baseline: 162.159.140.220	397.51	480.80	2.70	FRA
 ---
 rank	ip	tls_ms	ttfb_ms	mbps	colo
 1	162.159.60.207	320.23	236.84	10.20	SIN
@@ -127,7 +133,7 @@ Candidates flow through a measurement funnel, so slow or dead nodes never waste 
 | L2 · TLS handshake | real SNI handshake latency against `IP:443` | Top 15 |
 | L3 · HTTP download | throughput (MB/s), TTFB, colo code over a 2 s fetch | ranked |
 
-Probes run in a bounded thread pool (default concurrency 128 — friendly to home-router NAT tables), each worker on its own arena allocator. Providers that publish scattered single hosts instead of anycast ranges (Bunny) probe at a lower fixed width: a 128-wide SYN burst to such ranges gets dropped wholesale by NATs and rate filters.
+Probes run in a bounded thread pool (default concurrency 128 — friendly to home-router NAT tables), each worker on its own arena allocator. Providers that publish scattered single hosts instead of anycast ranges (Bunny, Gcore) probe at a lower fixed width: a 128-wide SYN burst to such ranges gets dropped wholesale by NATs and rate filters.
 
 ## Build from source
 

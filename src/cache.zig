@@ -19,6 +19,9 @@ pub const Entry = struct {
     key: []const u8,
     scanned_at: i64, // unix seconds
     results: []const ProbeResult = &.{},
+    /// The dns-default measurement captured alongside the scan, so `info`
+    /// can replay the comparison without probing.
+    baseline: ?ProbeResult = null,
 };
 
 pub fn nowSeconds(io: Io) i64 {
@@ -50,7 +53,7 @@ fn cachePath(allocator: std.mem.Allocator, filename: []const u8) ![]u8 {
 /// <base_dir>/.local/cache/spinip as needed. `base_dir` is $HOME in
 /// production and a temp dir in tests.
 pub fn save(io: Io, gpa: std.mem.Allocator, base_dir: Io.Dir, entry: Entry) !void {
-    const json = try std.json.Stringify.valueAlloc(gpa, entry, .{});
+    const json = try std.json.Stringify.valueAlloc(gpa, entry, .{ .emit_null_optional_fields = false });
     defer gpa.free(json);
 
     const filename = try keyToFilename(gpa, entry.key);
@@ -105,6 +108,7 @@ test "json roundtrip preserves fields" {
             .{ .ip = "140.82.112.3", .tls_ms = 42.5, .throughput_mbps = 8.1, .colo = "SJC" },
             .{ .ip = "140.82.113.4", .tls_ms = 51.0, .ttfb_ms = 90.2 },
         },
+        .baseline = .{ .ip = "140.82.99.99", .tls_ms = 88.0, .ttfb_ms = 120.5, .throughput_mbps = 3.2, .colo = "HKG" },
     };
 
     const json = try std.json.Stringify.valueAlloc(arena, original, .{});
@@ -116,6 +120,16 @@ test "json roundtrip preserves fields" {
     try std.testing.expectEqualStrings(original.results[0].ip, parsed.results[0].ip);
     try std.testing.expectEqual(original.results[0].tls_ms, parsed.results[0].tls_ms);
     try std.testing.expectEqualStrings(original.results[1].colo, parsed.results[1].colo);
+    try std.testing.expect(parsed.baseline != null);
+    try std.testing.expectEqualStrings(original.baseline.?.ip, parsed.baseline.?.ip);
+    try std.testing.expectEqual(original.baseline.?.tls_ms, parsed.baseline.?.tls_ms);
+    try std.testing.expectEqual(original.baseline.?.throughput_mbps, parsed.baseline.?.throughput_mbps);
+    try std.testing.expectEqualStrings(original.baseline.?.colo, parsed.baseline.?.colo);
+
+    // A cache written before baselines existed still parses, with null.
+    const legacy = try std.json.Stringify.valueAlloc(arena, Entry{ .key = "k", .scanned_at = 1, .results = &.{} }, .{});
+    const parsed_legacy = try std.json.parseFromSliceLeaky(Entry, arena, legacy, .{});
+    try std.testing.expect(parsed_legacy.baseline == null);
 }
 
 test "ttl boundary" {

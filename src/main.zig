@@ -23,7 +23,7 @@ const usage =
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
-    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny
+    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny | gcore
     \\  spinip [options] <domain>... shorthand for `spinip test <domain>...`
     \\
     \\Options:
@@ -32,7 +32,7 @@ const usage =
     \\      --dry-run                  alias of `check`
     \\      --force                    rescan every target now, ignoring the cache
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
-    \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny
+    \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
     \\      --tsv                      extended TSV: `---` sections of `key: value` meta + TSV tables
@@ -50,6 +50,10 @@ const usage =
     \\the previously ranked IPs are retried in order and the first healthy
     \\one is promoted — only when none of them answer is the full sweep
     \\redone. The first run (or --force) scans everything.
+    \\
+    \\Every ranking carries a dns baseline: the first DoH answer for the
+    \\host, measured with the same funnel, so pinned-vs-default reads as a
+    \\direct row comparison.
     \\
     \\`apply` pins the best IP per preset into /etc/hosts between spinip
     \\markers; everything outside the markers is left untouched. The write
@@ -117,7 +121,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (is(arg, "--preset")) {
             const v = try valueOf(args, &i, "--preset");
             const def = cidr.findPreset(v) orelse {
-                std.debug.print("spinip: unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny)\n", .{v});
+                std.debug.print("spinip: unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore)\n", .{v});
                 std.process.exit(2);
             };
             addPreset(&presets_buf, &n_presets, def.name);
@@ -175,7 +179,7 @@ pub fn main(init: std.process.Init) !void {
                     n_domains += 1;
                 },
                 .invalid => {
-                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny) nor a domain\n", .{arg});
+                    std.debug.print("spinip: '{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore) nor a domain\n", .{arg});
                     std.process.exit(2);
                 },
             }
@@ -233,6 +237,7 @@ pub fn main(init: std.process.Init) !void {
                             .status = "cached",
                             .scanned_at = e.scanned_at,
                             .rows = try rowsFromCache(arena, e.results),
+                            .baseline = baselineFromCache(e.baseline),
                         });
                         replayed = true;
                     }
@@ -291,10 +296,20 @@ pub fn main(init: std.process.Init) !void {
                     });
                     continue;
                 };
+                // The dns default for a domain test is the first DoH answer —
+                // what a resolver hands out first. Its funnel row IS the
+                // baseline when it survived the scan.
+                var baseline: ?prober.Result = null;
+                for (results) |r| {
+                    if (std.mem.eql(u8, &r.ip, &ips[0])) {
+                        baseline = r;
+                        break;
+                    }
+                }
                 // Cached under domain:<name> so a later info/apply pass can
                 // replay it once Milestone 3 lands.
                 const key = try std.fmt.allocPrint(arena, "domain:{s}", .{domain});
-                if (!no_cache) saveScan(init, arena, key, results);
+                if (!no_cache) saveScan(init, arena, key, results, baseline);
                 try sections.append(arena, .{
                     .kind = .ranking,
                     .preset = domain,
@@ -302,6 +317,7 @@ pub fn main(init: std.process.Init) !void {
                     .scanned_at = now,
                     .probed = ips.len,
                     .rows = try rowsFromScan(arena, results),
+                    .baseline = baselineFromResult(arena, baseline),
                 });
             }
             try sections.append(arena, .{ .kind = .status, .phase = "test", .outcome = "measured" });
@@ -346,7 +362,8 @@ pub fn main(init: std.process.Init) !void {
                 }
                 if (scanPreset(init, arena, def, concurrency, probe_out)) |scan| {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
-                    if (!no_cache) saveScan(init, arena, key, scan.results);
+                    const baseline = measureBaseline(init, arena, def.host, probe_out);
+                    if (!no_cache) saveScan(init, arena, key, scan.results, baseline);
                     try sections.append(arena, .{
                         .kind = .ranking,
                         .preset = def.name,
@@ -354,6 +371,7 @@ pub fn main(init: std.process.Init) !void {
                         .scanned_at = now,
                         .probed = scan.probed,
                         .rows = try rowsFromScan(arena, scan.results),
+                        .baseline = baselineFromResult(arena, baseline),
                     });
                     if (scan.results.len > 0) {
                         const best = scan.results[0];
@@ -370,6 +388,7 @@ pub fn main(init: std.process.Init) !void {
                             .status = "scan-failed",
                             .scanned_at = e.scanned_at,
                             .rows = try rowsFromCache(arena, e.results),
+                            .baseline = baselineFromCache(e.baseline),
                             .note = try std.fmt.allocPrint(arena, "scan failed ({s}) · cached ranking shown · --force rescans", .{@errorName(err)}),
                         });
                     } else {
@@ -500,6 +519,7 @@ fn revalidatePreset(
                 .status = "ok",
                 .scanned_at = entry.scanned_at,
                 .rows = try rowsFromCache(arena, entry.results),
+                .baseline = baselineFromCache(entry.baseline),
                 .note = try std.fmt.allocPrint(arena, "best {s} healthy · {d:.0} ms vs {d:.0} ms baseline · nothing rescanned", .{ best.ip, ms, baseline }),
             });
             return best;
@@ -521,7 +541,7 @@ fn revalidatePreset(
             w += 1;
         }
         const now = cache.nowSeconds(init.io);
-        const refreshed = cache.Entry{ .key = entry.key, .scanned_at = now, .results = results };
+        const refreshed = cache.Entry{ .key = entry.key, .scanned_at = now, .results = results, .baseline = entry.baseline };
         cache.save(init.io, arena, home_dir, refreshed) catch |err| {
             std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
         };
@@ -532,6 +552,7 @@ fn revalidatePreset(
             .status = "degraded-recovered",
             .scanned_at = now,
             .rows = try rowsFromCache(arena, refreshed.results),
+            .baseline = baselineFromCache(refreshed.baseline),
             .note = try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms) · ranking updated", .{ best.ip, r.ip, ms }),
         });
         return refreshed.results[0];
@@ -544,6 +565,16 @@ fn parseIp4(text: []const u8) ?[4]u8 {
     return addr.bytes;
 }
 
+/// The dns-default measurement: the first answer DoH returns for `host`,
+/// given the same handshake + download treatment as the funnel. DoH
+/// bypasses /etc/hosts, so the number stays honest even when the host is
+/// already pinned.
+fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, out: *Io.Writer) ?prober.Result {
+    const ips = doh.resolveDomain(init.io, arena, host, out) catch return null;
+    if (ips.len == 0) return null;
+    return prober.measureOne(init.io, arena, ips[0], host);
+}
+
 /// The hosts line for a preset's winner: the pair that was actually
 /// measured, tagged with its owner so later partial runs preserve it.
 fn pinEntry(arena: std.mem.Allocator, def: *const cidr.Preset, ip: []const u8, tls_ms: f64, throughput_mbps: f64, colo: []const u8) !atomic.Entry {
@@ -554,26 +585,31 @@ fn pinEntry(arena: std.mem.Allocator, def: *const cidr.Preset, ip: []const u8, t
     return .{ .owner = def.name, .ip = ip, .host = def.host, .note = note };
 }
 
-fn saveScan(init: std.process.Init, arena: std.mem.Allocator, key: []const u8, results: []const prober.Result) void {
+fn toCacheResult(arena: std.mem.Allocator, r: prober.Result) ?cache.ProbeResult {
+    const ip_buf = arena.alloc(u8, 16) catch return null;
+    return .{
+        .ip = cidr.formatIp4(r.ip, ip_buf),
+        .tls_ms = r.tls_ms,
+        .ttfb_ms = r.ttfb_ms,
+        .throughput_mbps = r.throughput_mbps,
+        .colo = arena.dupe(u8, r.coloSlice()) catch return null,
+    };
+}
+
+fn saveScan(init: std.process.Init, arena: std.mem.Allocator, key: []const u8, results: []const prober.Result, baseline: ?prober.Result) void {
     const home = init.environ_map.get("HOME") orelse return;
     var home_dir = Io.Dir.openDirAbsolute(init.io, home, .{}) catch return;
     defer home_dir.close(init.io);
 
     const cache_results = arena.alloc(cache.ProbeResult, results.len) catch return;
     for (results, cache_results) |r, *cr| {
-        const ip_buf = arena.alloc(u8, 16) catch return;
-        cr.* = .{
-            .ip = cidr.formatIp4(r.ip, ip_buf),
-            .tls_ms = r.tls_ms,
-            .ttfb_ms = r.ttfb_ms,
-            .throughput_mbps = r.throughput_mbps,
-            .colo = arena.dupe(u8, r.coloSlice()) catch return,
-        };
+        cr.* = toCacheResult(arena, r) orelse return;
     }
     cache.save(init.io, arena, home_dir, .{
         .key = key,
         .scanned_at = cache.nowSeconds(init.io),
         .results = cache_results,
+        .baseline = if (baseline) |b| toCacheResult(arena, b) else null,
     }) catch |err| {
         std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
     };
@@ -596,6 +632,38 @@ const Row = struct {
     colo: []const u8,
 };
 
+/// The dns default, shown as its own row next to a ranking so the
+/// pinned-vs-default comparison reads directly.
+const Baseline = struct {
+    ip: []const u8,
+    tls_ms: f64,
+    ttfb_ms: f64,
+    mbps: f64,
+    colo: []const u8,
+};
+
+fn baselineFromCache(p: ?cache.ProbeResult) ?Baseline {
+    return if (p) |b| .{
+        .ip = b.ip,
+        .tls_ms = b.tls_ms,
+        .ttfb_ms = b.ttfb_ms,
+        .mbps = b.throughput_mbps,
+        .colo = b.colo,
+    } else null;
+}
+
+fn baselineFromResult(arena: std.mem.Allocator, r: ?prober.Result) ?Baseline {
+    const res = r orelse return null;
+    const ip_buf = arena.alloc(u8, 16) catch return null;
+    return .{
+        .ip = cidr.formatIp4(res.ip, ip_buf),
+        .tls_ms = res.tls_ms,
+        .ttfb_ms = res.ttfb_ms,
+        .mbps = res.throughput_mbps,
+        .colo = arena.dupe(u8, res.coloSlice()) catch return null,
+    };
+}
+
 /// One `---` section of the document. Rankings carry provenance meta plus
 /// rows; hosts carries phase/outcome plus the pins; status is meta only.
 const Section = struct {
@@ -606,6 +674,7 @@ const Section = struct {
     scanned_at: i64 = 0,
     probed: usize = 0,
     rows: []const Row = &.{},
+    baseline: ?Baseline = null,
     phase: []const u8 = "",
     outcome: []const u8 = "",
     pins: []const atomic.Entry = &.{},
@@ -699,6 +768,13 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                     for (s.rows) |r| {
                         try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
                     }
+                    if (s.baseline) |b| {
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
+                        if (b.tls_ms > 0 and s.rows[0].tls_ms > 0) {
+                            const speedup = b.tls_ms / s.rows[0].tls_ms;
+                            try out.print("  \x1b[2m↳ best {d:.0} ms tls · {d:.1}× faster than the dns default ({d:.0} ms)\x1b[0m\n", .{ s.rows[0].tls_ms, speedup, b.tls_ms });
+                        }
+                    }
                 } else {
                     try out.writeAll("  \x1b[2m(no ranked results)\x1b[0m\n");
                 }
@@ -748,6 +824,7 @@ fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
                 if (s.status.len > 0) try out.print("status: {s}\n", .{s.status});
                 if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
                 if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
+                if (s.baseline) |b| try out.print("baseline: {s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
                 if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
                 try out.writeAll("---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n");
                 for (s.rows) |r| {
@@ -796,6 +873,9 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                 if (s.status.len > 0) try out.print("status: {s}\n", .{try ymlQuote(arena, s.status)});
                 if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
                 if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
+                if (s.baseline) |b| try out.print("baseline: {{ ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s} }}\n", .{
+                    try ymlQuote(arena, b.ip), b.tls_ms, b.ttfb_ms, b.mbps, try ymlQuote(arena, b.colo),
+                });
                 if (s.note.len > 0) try out.print("note: {s}\n", .{try ymlQuote(arena, s.note)});
                 if (s.rows.len == 0) {
                     try out.writeAll("rows: []\n");
@@ -833,6 +913,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
 }
 
 const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8 };
+const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8 };
 const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
 
 fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
@@ -852,6 +933,13 @@ fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Secti
                     .status = if (s.status.len > 0) s.status else @as(?[]const u8, null),
                     .scanned_at = if (s.scanned_at > 0) s.scanned_at else @as(?i64, null),
                     .probed = if (s.probed > 0) s.probed else @as(?usize, null),
+                    .baseline = if (s.baseline) |b| BaselineJson{
+                        .ip = b.ip,
+                        .tls_ms = b.tls_ms,
+                        .ttfb_ms = b.ttfb_ms,
+                        .mbps = b.mbps,
+                        .colo = b.colo,
+                    } else @as(?BaselineJson, null),
                     .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
                     .rows = rows,
                 }, opts, out);
@@ -913,7 +1001,7 @@ test "renderers agree on the section structure" {
     const sections = [_]Section{
         .{ .kind = .ranking, .preset = "cloudflare", .source = "cache", .status = "ok", .scanned_at = 1766100000, .rows = &.{
             .{ .rank = 1, .ip = "104.18.39.127", .tls_ms = 125.3, .ttfb_ms = 131, .mbps = 11.8, .colo = "SIN" },
-        } },
+        }, .baseline = .{ .ip = "172.64.35.99", .tls_ms = 180.2, .ttfb_ms = 190.0, .mbps = 6.4, .colo = "SIN" } },
         .{ .kind = .hosts, .phase = "hosts", .outcome = "written", .pins = &.{
             .{ .owner = "cloudflare", .ip = "104.18.39.127", .host = "speed.cloudflare.com" },
         } },
@@ -925,7 +1013,7 @@ test "renderers agree on the section structure" {
         defer buf.deinit();
         try renderTsv(&buf.writer, &sections);
         const text = buf.written();
-        try testing.expect(std.mem.startsWith(u8, text, "---\npreset: cloudflare\nsource: cache\nstatus: ok\nscanned_at: 1766100000\n---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n"));
+        try testing.expect(std.mem.startsWith(u8, text, "---\npreset: cloudflare\nsource: cache\nstatus: ok\nscanned_at: 1766100000\nbaseline: 172.64.35.99\t180.20\t190.00\t6.40\tSIN\n---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n"));
         try testing.expect(std.mem.indexOf(u8, text, "1\t104.18.39.127\t125.30\t131.00\t11.80\tSIN\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "phase: hosts\noutcome: written\n---\nowner\tip\thost\ncloudflare\t104.18.39.127\tspeed.cloudflare.com\n") != null);
         try testing.expect(std.mem.endsWith(u8, text, "---\nphase: check\noutcome: untouched\n---\n"));
@@ -937,6 +1025,7 @@ test "renderers agree on the section structure" {
         try renderYml(arena, &buf.writer, &sections);
         const text = buf.written();
         try testing.expect(std.mem.indexOf(u8, text, "---\npreset: \"cloudflare\"\nsource: \"cache\"\nstatus: \"ok\"\nscanned_at: 1766100000\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "baseline: { ip: \"172.64.35.99\", tls_ms: 180.20, ttfb_ms: 190.00, mbps: 6.40, colo: \"SIN\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "  - { rank: 1, ip: \"104.18.39.127\", tls_ms: 125.30, ttfb_ms: 131.00, mbps: 11.80, colo: \"SIN\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "  - { owner: \"cloudflare\", ip: \"104.18.39.127\", host: \"speed.cloudflare.com\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "phase: \"check\"\noutcome: \"untouched\"\n") != null);
@@ -950,6 +1039,7 @@ test "renderers agree on the section structure" {
         try testing.expect(std.mem.startsWith(u8, text, "[{"));
         try testing.expect(std.mem.endsWith(u8, text, "}]\n"));
         try testing.expect(std.mem.indexOf(u8, text, "\"preset\":\"cloudflare\"") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"baseline\":{\"ip\":\"172.64.35.99\",\"tls_ms\":180.2") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"hosts\",\"outcome\":\"written\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"check\",\"outcome\":\"untouched\"") != null);
         // probed=0 is omitted, not emitted as null.

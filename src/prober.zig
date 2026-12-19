@@ -378,7 +378,8 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     // request is out the reader's deadline is re-armed to the download
     // window, so slow handshakes on high-RTT links cannot starve the
     // throughput measurement.
-    const c = (try tlsConnect(io, arena, in.ip, host)).conn;
+    const hs = try tlsConnect(io, arena, in.ip, host);
+    const c = hs.conn;
 
     const t_req = Io.Timestamp.now(io, .awake);
 
@@ -412,7 +413,9 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     const t_end = Io.Timestamp.now(io, .awake);
     c.stream.close(io);
 
-    var res = Result{ .ip = in.ip, .tls_ms = in.tls_ms };
+    // The funnel passes the L2 handshake time in; a standalone call (in.tls_ms
+    // == 0) falls back to the handshake this very connection just did.
+    var res = Result{ .ip = in.ip, .tls_ms = if (in.tls_ms > 0) in.tls_ms else hs.tls_ms };
     if (first_byte_at) |fb| {
         res.ttfb_ms = elapsedMs(t_req, fb);
         // Throughput is measured over the download itself (first byte to
@@ -424,6 +427,14 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     }
     parseColo(headers.items, &res.colo);
     return res;
+}
+
+/// One full measurement of a single IP — handshake plus HTTP download, the
+/// same treatment the funnel gives a candidate. This is the baseline path:
+/// what the DNS default would have given you, measured identically. Returns
+/// null when the IP does not answer.
+pub fn measureOne(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) ?Result {
+    return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host) catch null;
 }
 
 /// One HTTPS GET with a custom path and Accept header, returning the whole
