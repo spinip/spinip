@@ -61,7 +61,10 @@ untouched. `info` and `host` are instant reads from the cache and
 `spinip test <domain>...` speedtests any site: each domain is resolved over
 DNS-over-HTTPS (Cloudflare, Google and AliDNS resolvers, answers merged so
 you see the IPs the domain resolves to globally), then the merged candidates
-flow through the same TLS/HTTP funnel and print one ranking per domain. It
+flow through the same TLS/HTTP funnel and print one ranking per domain.
+The resolved IPs are also matched against the built-in CDN tables, so each
+ranking names the CDN(s) the domain is sitting on (`via cloudflare 2/2`) —
+or says `no known cdn` for sites on their own network. It
 is read-only and never touches `/etc/hosts`; typing a bare domain without a
 verb (`spinip github.com`) routes into it.
 

@@ -638,6 +638,32 @@ pub fn parseAll(allocator: std.mem.Allocator, texts: []const []const u8) ![]Cidr
     return out.toOwnedSlice(allocator);
 }
 
+/// One "which CDN is this domain on" answer row: a preset name plus how
+/// many of the domain's resolved IPs sit inside that preset's ranges.
+pub const CdnMatch = struct { name: []const u8, count: usize };
+
+/// Classifies resolved IPs against the built-in preset tables, in table
+/// order. Unmatched IPs belong to no preset — that absence is the answer
+/// for domains on their own network (or an unknown CDN).
+pub fn classifyIps(allocator: std.mem.Allocator, ips: []const [4]u8) ![]CdnMatch {
+    var out: std.ArrayList(CdnMatch) = .empty;
+    errdefer out.deinit(allocator);
+    for (&presets) |*p| {
+        const ranges = try parseAll(allocator, p.cidrs);
+        var count: usize = 0;
+        for (ips) |ip| {
+            for (ranges) |c| {
+                if (c.contains(ip)) {
+                    count += 1;
+                    break;
+                }
+            }
+        }
+        if (count > 0) try out.append(allocator, .{ .name = p.name, .count = count });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 test "every preset parses" {
     const a = std.testing.allocator;
     for (&presets) |*p| {
@@ -645,6 +671,25 @@ test "every preset parses" {
         a.free(cidrs);
         try std.testing.expect(p.cidrs.len > 0);
     }
+}
+
+test "classify ips against the preset tables" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cdns = try classifyIps(arena, &.{
+        .{ 104, 16, 1, 1 }, // cloudflare 104.16.0.0/13
+        .{ 151, 101, 1, 229 }, // fastly 151.101.0.0/16
+        .{ 8, 8, 8, 8 }, // google dns — no preset
+    });
+    try std.testing.expectEqual(@as(usize, 2), cdns.len);
+    try std.testing.expectEqualStrings("cloudflare", cdns[0].name);
+    try std.testing.expectEqual(@as(usize, 1), cdns[0].count);
+    try std.testing.expectEqualStrings("fastly", cdns[1].name);
+
+    const none = try classifyIps(arena, &.{.{ 8, 8, 8, 8 }});
+    try std.testing.expectEqual(@as(usize, 0), none.len);
 }
 
 test "parse and contains" {

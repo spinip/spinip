@@ -18,7 +18,7 @@ const usage =
     \\  spinip                       show the current data: cached rankings per preset, instantly
     \\  spinip info                  the default, spelled out: instant cache replay, never probes
     \\  spinip check                 run the verification and show the winners — reads only, never writes
-    \\  spinip test <domain>...      speedtest: resolve each domain over DoH, rank its edge IPs
+    \\  spinip test <domain>...      speedtest a site: DoH-resolve it, rank its edge IPs, name its CDN(s)
     \\  spinip apply                 pin the winners into /etc/hosts (the only sudo step)
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
@@ -296,6 +296,7 @@ pub fn main(init: std.process.Init) !void {
                     });
                     continue;
                 };
+                const cdns = cidr.classifyIps(arena, ips) catch &[_]cidr.CdnMatch{};
                 const results = prober.run(init.io, arena, ips, domain, @min(concurrency, 32), probe_out) catch |err| {
                     try sections.append(arena, .{
                         .kind = .ranking,
@@ -303,6 +304,8 @@ pub fn main(init: std.process.Init) !void {
                         .source = "doh",
                         .status = "failed",
                         .scanned_at = now,
+                        .cdns = cdns,
+                        .is_domain = true,
                         .note = try std.fmt.allocPrint(arena, "probe failed ({s})", .{@errorName(err)}),
                     });
                     continue;
@@ -329,6 +332,8 @@ pub fn main(init: std.process.Init) !void {
                     .probed = ips.len,
                     .rows = try rowsFromScan(arena, results),
                     .baseline = baselineFromResult(arena, baseline),
+                    .cdns = cdns,
+                    .is_domain = true,
                 });
             }
             try sections.append(arena, .{ .kind = .status, .phase = "test", .outcome = "measured" });
@@ -702,6 +707,9 @@ const Section = struct {
     probed: usize = 0,
     rows: []const Row = &.{},
     baseline: ?Baseline = null,
+    /// Domain rankings carry which CDN(s) the resolved IPs belong to.
+    cdns: []const cidr.CdnMatch = &.{},
+    is_domain: bool = false,
     phase: []const u8 = "",
     outcome: []const u8 = "",
     pins: []const atomic.Entry = &.{},
@@ -787,6 +795,22 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                     try out.print(" · \x1b[2mno data\x1b[0m", .{});
                 } else {
                     try out.print(" · \x1b[31m{s}\x1b[0m", .{s.status});
+                }
+                // Which CDN the resolved IPs belong to is worth saying even
+                // when the probe itself failed — it answers "what is this
+                // site on" without needing a single byte of throughput.
+                if (s.cdns.len > 0) {
+                    try out.writeAll(" · via ");
+                    for (s.cdns, 0..) |c, idx| {
+                        if (idx > 0) try out.writeAll(", ");
+                        if (s.probed > 0) {
+                            try out.print("{s} {d}/{d}", .{ c.name, c.count, s.probed });
+                        } else {
+                            try out.print("{s} {d}", .{ c.name, c.count });
+                        }
+                    }
+                } else if (s.is_domain) {
+                    try out.writeAll(" · \x1b[2mno known cdn\x1b[0m");
                 }
                 if (s.scanned_at > 0) try out.print(" · {s}", .{try ageShort(arena, s.scanned_at, now)});
                 try out.writeAll("\n");
@@ -890,6 +914,16 @@ fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
                 if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
                 if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
                 if (s.baseline) |b| try out.print("baseline: {s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
+                if (s.cdns.len > 0) {
+                    try out.writeAll("cdn: ");
+                    for (s.cdns, 0..) |c, idx| {
+                        if (idx > 0) try out.writeAll(", ");
+                        try out.print("{s} {d}", .{ c.name, c.count });
+                    }
+                    try out.writeAll("\n");
+                } else if (s.is_domain) {
+                    try out.writeAll("cdn: none\n");
+                }
                 if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
                 try out.writeAll("---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n");
                 for (s.rows) |r| {
@@ -941,6 +975,16 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                 if (s.baseline) |b| try out.print("baseline: {{ ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s} }}\n", .{
                     try ymlQuote(arena, b.ip), b.tls_ms, b.ttfb_ms, b.mbps, try ymlQuote(arena, b.colo),
                 });
+                if (s.cdns.len > 0) {
+                    try out.writeAll("cdn: [");
+                    for (s.cdns, 0..) |c, idx| {
+                        if (idx > 0) try out.writeAll(", ");
+                        try out.print("{{ name: {s}, count: {d} }}", .{ try ymlQuote(arena, c.name), c.count });
+                    }
+                    try out.writeAll("]\n");
+                } else if (s.is_domain) {
+                    try out.writeAll("cdn: []\n");
+                }
                 if (s.note.len > 0) try out.print("note: {s}\n", .{try ymlQuote(arena, s.note)});
                 if (s.rows.len == 0) {
                     try out.writeAll("rows: []\n");
@@ -979,6 +1023,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
 
 const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8 };
 const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8 };
+const CdnJson = struct { name: []const u8, count: usize };
 const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
 
 fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
@@ -1005,6 +1050,11 @@ fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Secti
                         .mbps = b.mbps,
                         .colo = b.colo,
                     } else @as(?BaselineJson, null),
+                    .cdn = if (s.is_domain) blk: {
+                        const arr = try arena.alloc(CdnJson, s.cdns.len);
+                        for (s.cdns, 0..) |c, j| arr[j] = .{ .name = c.name, .count = c.count };
+                        break :blk arr;
+                    } else @as(?[]const CdnJson, null),
                     .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
                     .rows = rows,
                 }, opts, out);
@@ -1066,7 +1116,9 @@ test "renderers agree on the section structure" {
     const sections = [_]Section{
         .{ .kind = .ranking, .preset = "cloudflare", .source = "cache", .status = "ok", .scanned_at = 1766100000, .rows = &.{
             .{ .rank = 1, .ip = "104.18.39.127", .tls_ms = 125.3, .ttfb_ms = 131, .mbps = 11.8, .colo = "SIN" },
-        }, .baseline = .{ .ip = "172.64.35.99", .tls_ms = 180.2, .ttfb_ms = 190.0, .mbps = 6.4, .colo = "SIN" } },
+        }, .baseline = .{ .ip = "172.64.35.99", .tls_ms = 180.2, .ttfb_ms = 190.0, .mbps = 6.4, .colo = "SIN" }, .cdns = &.{
+            .{ .name = "cloudflare", .count = 1 },
+        }, .is_domain = true },
         .{ .kind = .hosts, .phase = "hosts", .outcome = "written", .pins = &.{
             .{ .owner = "cloudflare", .ip = "104.18.39.127", .host = "speed.cloudflare.com" },
         } },
@@ -1078,7 +1130,7 @@ test "renderers agree on the section structure" {
         defer buf.deinit();
         try renderTsv(&buf.writer, &sections);
         const text = buf.written();
-        try testing.expect(std.mem.startsWith(u8, text, "---\npreset: cloudflare\nsource: cache\nstatus: ok\nscanned_at: 1766100000\nbaseline: 172.64.35.99\t180.20\t190.00\t6.40\tSIN\n---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n"));
+        try testing.expect(std.mem.startsWith(u8, text, "---\npreset: cloudflare\nsource: cache\nstatus: ok\nscanned_at: 1766100000\nbaseline: 172.64.35.99\t180.20\t190.00\t6.40\tSIN\ncdn: cloudflare 1\n---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n"));
         try testing.expect(std.mem.indexOf(u8, text, "1\t104.18.39.127\t125.30\t131.00\t11.80\tSIN\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "phase: hosts\noutcome: written\n---\nowner\tip\thost\ncloudflare\t104.18.39.127\tspeed.cloudflare.com\n") != null);
         try testing.expect(std.mem.endsWith(u8, text, "---\nphase: check\noutcome: untouched\n---\n"));
@@ -1091,6 +1143,7 @@ test "renderers agree on the section structure" {
         const text = buf.written();
         try testing.expect(std.mem.indexOf(u8, text, "---\npreset: \"cloudflare\"\nsource: \"cache\"\nstatus: \"ok\"\nscanned_at: 1766100000\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "baseline: { ip: \"172.64.35.99\", tls_ms: 180.20, ttfb_ms: 190.00, mbps: 6.40, colo: \"SIN\" }\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "cdn: [{ name: \"cloudflare\", count: 1 }]\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "  - { rank: 1, ip: \"104.18.39.127\", tls_ms: 125.30, ttfb_ms: 131.00, mbps: 11.80, colo: \"SIN\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "  - { owner: \"cloudflare\", ip: \"104.18.39.127\", host: \"speed.cloudflare.com\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "phase: \"check\"\noutcome: \"untouched\"\n") != null);
@@ -1105,6 +1158,7 @@ test "renderers agree on the section structure" {
         try testing.expect(std.mem.endsWith(u8, text, "}]\n"));
         try testing.expect(std.mem.indexOf(u8, text, "\"preset\":\"cloudflare\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"baseline\":{\"ip\":\"172.64.35.99\",\"tls_ms\":180.2") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"cdn\":[{\"name\":\"cloudflare\",\"count\":1}]") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"hosts\",\"outcome\":\"written\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"check\",\"outcome\":\"untouched\"") != null);
         // probed=0 is omitted, not emitted as null.
