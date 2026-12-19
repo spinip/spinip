@@ -44,7 +44,7 @@ spinip host                  # show the host table: what spinip has pinned in /e
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
 spinip cloudflare            # a preset name as a plain argument — same as --preset (cf works too)
-spinip test github.com hf.co # speedtest: resolve domains over DoH, rank their edge IPs
+spinip test github.com hf.co # speedtest: DoH-resolve, name the CDN(s), sweep their ranges
 spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
 spinip -v                    # full table + live scan progress (default: top 3, quiet)
@@ -64,9 +64,15 @@ you see the IPs the domain resolves to globally), then the merged candidates
 flow through the same TLS/HTTP funnel and print one ranking per domain.
 The resolved IPs are also matched against the built-in CDN tables, so each
 ranking names the CDN(s) the domain is sitting on (`via cloudflare 2/2`) —
-or says `no known cdn` for sites on their own network. It
-is read-only and never touches `/etc/hosts`; typing a bare domain without a
-verb (`spinip github.com`) routes into it.
+or says `no known cdn` for sites on their own network. For the CDNs whose
+edges serve every customer by SNI (Cloudflare, Fastly, CloudFront) the
+ranking goes further and sweeps the provider's official ranges with the
+domain's own SNI, so the table ranks the whole pool — not just the handful
+of IPs DNS handed out this round; every row carries its pool in a `cdn`
+column, and the CNAME chain from the DNS answer is printed
+(`cname → jsdelivr.map.fastly.net`) since it names the pool this resolution
+landed on. It is read-only and never touches `/etc/hosts`; typing a bare
+domain without a verb (`spinip github.com`) routes into it.
 
 Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is

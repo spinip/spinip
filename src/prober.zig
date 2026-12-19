@@ -350,6 +350,7 @@ const HttpShared = struct {
     inputs: []const L2,
     results: []Result,
     next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(usize) = .init(0),
 };
 
 fn httpWorker(shared: *HttpShared) void {
@@ -362,8 +363,10 @@ fn httpWorker(shared: *HttpShared) void {
         if (i >= shared.inputs.len) return;
         _ = arena_state.reset(.retain_capacity);
 
-        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host) catch |err| blk: {
-            std.debug.print("spinip: L3 probe failed for one candidate: {s}\n", .{@errorName(err)});
+        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host) catch blk: {
+            // Counted, not printed here: worker threads share no writer, and
+            // the summary goes through `progress` so quiet mode stays quiet.
+            _ = shared.failed.fetchAdd(1, .monotonic);
             break :blk failedResult(shared.inputs[i].ip);
         };
     }
@@ -548,6 +551,8 @@ pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u
     }
     if (spawned == 0) httpWorker(&shared);
     for (threads[0..spawned]) |*t| t.join();
+    const l3_failed = shared.failed.load(.monotonic);
+    if (l3_failed > 0) try progress.print("L3 HTTP: {d} of {d} probes failed\n", .{ l3_failed, l2.len });
 
     // L3 failures are dropped, not zeroed into the ranking — a row whose
     // download never produced a first byte says nothing about speed, and

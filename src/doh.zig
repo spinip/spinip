@@ -23,10 +23,20 @@ const resolvers = [_]Resolver{
 
 const request_total_ns: u64 = 4 * std.time.ns_per_s;
 
-/// Merge the A-record answers of every reachable resolver, keeping order and
+/// A domain's DoH answer in both halves: the merged A records, and the
+/// CNAME chain names (dot-trimmed, deduped). The alias half is evidence
+/// DNS rotation otherwise hides — `cdn.jsdelivr.net.cdn.cloudflare.net`
+/// names the pool this resolution landed on.
+pub const Resolution = struct {
+    ips: [][4]u8,
+    aliases: []const []const u8,
+};
+
+/// Merge the answers of every reachable resolver, keeping order and
 /// uniqueness. Fails with NoAnswers when no resolver yields a usable record.
-pub fn resolveDomain(io: Io, arena: std.mem.Allocator, domain: []const u8, progress: *Io.Writer) ![][4]u8 {
+pub fn resolveDomain(io: Io, arena: std.mem.Allocator, domain: []const u8, progress: *Io.Writer) !Resolution {
     var unique: std.ArrayList([4]u8) = .empty;
+    var aliases: std.ArrayList([]const u8) = .empty;
 
     for (resolvers) |r| {
         const path = try std.fmt.allocPrint(arena, "{s}?name={s}&type=A", .{ r.query_path, domain });
@@ -34,38 +44,63 @@ pub fn resolveDomain(io: Io, arena: std.mem.Allocator, domain: []const u8, progr
             progress.print("spinip: {s} unreachable ({s})\n", .{ r.sni, @errorName(err) }) catch {};
             continue;
         };
-        for (try ipsFromJson(arena, body)) |ip| {
-            var seen = false;
-            for (unique.items) |u| {
-                if (std.mem.eql(u8, &u, &ip)) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) try unique.append(arena, ip);
+        const answers = try answersFromJson(arena, body);
+        for (answers.ips) |ip| {
+            if (!containsIp(unique.items, ip)) try unique.append(arena, ip);
+        }
+        for (answers.aliases) |alias| {
+            if (!containsStr(aliases.items, alias)) try aliases.append(arena, alias);
         }
     }
 
     if (unique.items.len == 0) return error.NoAnswers;
-    return unique.items;
+    return .{ .ips = unique.items, .aliases = aliases.items };
 }
 
-fn ipsFromJson(arena: std.mem.Allocator, body: []const u8) ![][4]u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return &.{};
-    const answers = (if (parsed == .object) parsed.object.get("Answer") else null) orelse return &.{};
-    if (answers != .array) return &.{};
+fn containsIp(ips: []const [4]u8, ip: [4]u8) bool {
+    for (ips) |u| {
+        if (std.mem.eql(u8, &u, &ip)) return true;
+    }
+    return false;
+}
+
+fn containsStr(items: []const []const u8, s: []const u8) bool {
+    for (items) |u| {
+        if (std.mem.eql(u8, u, s)) return true;
+    }
+    return false;
+}
+
+const Answers = struct { ips: []const [4]u8, aliases: []const []const u8 };
+
+fn answersFromJson(arena: std.mem.Allocator, body: []const u8) !Answers {
+    const empty = Answers{ .ips = &.{}, .aliases = &.{} };
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return empty;
+    const answers = (if (parsed == .object) parsed.object.get("Answer") else null) orelse return empty;
+    if (answers != .array) return empty;
 
     var ips: std.ArrayList([4]u8) = .empty;
+    var aliases: std.ArrayList([]const u8) = .empty;
     for (answers.array.items) |item| {
         if (item != .object) continue;
         const t = item.object.get("type") orelse continue;
-        if (t != .integer or t.integer != 1) continue; // A records only
+        if (t != .integer) continue;
         const data = item.object.get("data") orelse continue;
         if (data != .string) continue;
-        const ip = parseIp4(data.string) orelse continue;
-        try ips.append(arena, ip);
+        switch (t.integer) {
+            1 => { // A record
+                const ip = parseIp4(data.string) orelse continue;
+                try ips.append(arena, ip);
+            },
+            5 => { // CNAME: the chain names the pool this answer came from
+                var name = data.string;
+                if (name.len > 0 and name[name.len - 1] == '.') name = name[0 .. name.len - 1];
+                if (name.len > 0) try aliases.append(arena, name);
+            },
+            else => {},
+        }
     }
-    return ips.items;
+    return .{ .ips = ips.items, .aliases = aliases.items };
 }
 
 fn parseIp4(text: []const u8) ?[4]u8 {
@@ -80,7 +115,7 @@ fn parseIp4(text: []const u8) ?[4]u8 {
     return if (i == 4) out else null;
 }
 
-test "ipsFromJson keeps A records and skips CNAME/AAAA" {
+test "answersFromJson keeps A records and CNAMEs, skips AAAA" {
     const arena = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(arena);
     defer arena_state.deinit();
@@ -94,17 +129,20 @@ test "ipsFromJson keeps A records and skips CNAME/AAAA" {
         \\  {"name":"x.com.","type":28,"TTL":60,"data":"2a04:4e42::361"}
         \\]}
     ;
-    const ips = try ipsFromJson(a, body);
-    try std.testing.expectEqual(@as(usize, 2), ips.len);
-    try std.testing.expectEqual([4]u8{ 140, 82, 112, 3 }, ips[0]);
-    try std.testing.expectEqual([4]u8{ 140, 82, 113, 4 }, ips[1]);
+    const answers = try answersFromJson(a, body);
+    try std.testing.expectEqual(@as(usize, 2), answers.ips.len);
+    try std.testing.expectEqual([4]u8{ 140, 82, 112, 3 }, answers.ips[0]);
+    try std.testing.expectEqual([4]u8{ 140, 82, 113, 4 }, answers.ips[1]);
+    try std.testing.expectEqual(@as(usize, 1), answers.aliases.len);
+    try std.testing.expectEqualStrings("x.com.cdn-provider.net", answers.aliases[0]);
 }
 
-test "ipsFromJson tolerates answers-less error replies" {
+test "answersFromJson tolerates answers-less error replies" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const ips = try ipsFromJson(arena_state.allocator(), "{\"Status\":3}");
-    try std.testing.expectEqual(@as(usize, 0), ips.len);
+    const answers = try answersFromJson(arena_state.allocator(), "{\"Status\":3}");
+    try std.testing.expectEqual(@as(usize, 0), answers.ips.len);
+    try std.testing.expectEqual(@as(usize, 0), answers.aliases.len);
 }
 
 test "parseIp4 rejects ports, IPv6 and junk" {

@@ -664,6 +664,56 @@ pub fn classifyIps(allocator: std.mem.Allocator, ips: []const [4]u8) ![]CdnMatch
     return out.toOwnedSlice(allocator);
 }
 
+/// The preset table one IP sits in, or null — per-row, so a domain ranking
+/// can show which pool each measured edge came from.
+pub fn classifyIp(allocator: std.mem.Allocator, ip: [4]u8) ?[]const u8 {
+    for (&presets) |*p| {
+        const ranges = parseAll(allocator, p.cidrs) catch continue;
+        for (ranges) |c| {
+            if (c.contains(ip)) return p.name;
+        }
+    }
+    return null;
+}
+
+/// Providers whose edges serve every customer domain by SNI, so probing
+/// their whole published range with a third-party domain's SNI is sound
+/// (same promise the FAQ makes for cross-domain pinning). bunny/gcore
+/// edges are per-customer configured — a domain on them keeps only the
+/// IPs DNS actually handed out.
+pub fn expandable(name: []const u8) bool {
+    return std.mem.eql(u8, name, "cloudflare") or
+        std.mem.eql(u8, name, "fastly") or
+        std.mem.eql(u8, name, "cloudfront");
+}
+
+/// The preset a CNAME chain link names, by provider token
+/// (`cdn.jsdelivr.net.cdn.cloudflare.net` → cloudflare). Case-insensitive
+/// substring; null when the alias names no known provider.
+pub fn cdnFromAlias(alias: []const u8) ?[]const u8 {
+    const names = [_][]const u8{ "cloudflare", "fastly", "cloudfront", "bunny", "gcore" };
+    for (&names) |*n| {
+        if (containsIgnoreCase(alias, n.*)) return n.*;
+    }
+    return null;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var matched = true;
+        for (needle, 0..) |ch, j| {
+            if (std.ascii.toLower(haystack[i + j]) != ch) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
 test "every preset parses" {
     const a = std.testing.allocator;
     for (&presets) |*p| {
@@ -690,6 +740,32 @@ test "classify ips against the preset tables" {
 
     const none = try classifyIps(arena, &.{.{ 8, 8, 8, 8 }});
     try std.testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "classifyIp names the table an ip sits in" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("fastly", classifyIp(arena, .{ 151, 101, 1, 229 }).?);
+    try std.testing.expectEqualStrings("cloudflare", classifyIp(arena, .{ 104, 16, 1, 1 }).?);
+    try std.testing.expect(classifyIp(arena, .{ 8, 8, 8, 8 }) == null);
+}
+
+test "expandable covers the same-pool cdns only" {
+    try std.testing.expect(expandable("cloudflare"));
+    try std.testing.expect(expandable("fastly"));
+    try std.testing.expect(expandable("cloudfront"));
+    try std.testing.expect(!expandable("bunny"));
+    try std.testing.expect(!expandable("gcore"));
+}
+
+test "cdnFromAlias matches provider tokens in cname chains" {
+    try std.testing.expectEqualStrings("cloudflare", cdnFromAlias("cdn.jsdelivr.net.cdn.cloudflare.net").?);
+    try std.testing.expectEqualStrings("fastly", cdnFromAlias("jsdelivr.map.Fastly.net").?);
+    try std.testing.expectEqualStrings("bunny", cdnFromAlias("bunny.net").?);
+    try std.testing.expect(cdnFromAlias("github.com") == null);
+    try std.testing.expect(cdnFromAlias("dl.google.com") == null);
 }
 
 test "parse and contains" {
