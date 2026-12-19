@@ -772,18 +772,33 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                         try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
                         // The pin is one row, so both comparisons read against
                         // rank 1 — the IP you actually get — not the per-column
-                        // table minimum.
+                        // table minimum. An axis below 1× is told as "slower",
+                        // never as a fractional "faster".
                         const best = s.rows[0];
-                        const tls_part: ?[]const u8 = if (b.tls_ms > 0 and best.tls_ms > 0)
-                            try std.fmt.allocPrint(arena, "tls {d:.1}× faster ({d:.0} vs {d:.0} ms)", .{ b.tls_ms / best.tls_ms, best.tls_ms, b.tls_ms })
-                        else
-                            null;
-                        const bw_part: ?[]const u8 = if (b.mbps > 0 and best.mbps > 0)
-                            try std.fmt.allocPrint(arena, "bandwidth {d:.1}× ({d:.1} vs {d:.1} MB/s)", .{ best.mbps / b.mbps, best.mbps, b.mbps })
-                        else
-                            null;
+                        var winning = true;
+                        var tls_part: ?[]const u8 = null;
+                        var bw_part: ?[]const u8 = null;
+                        if (b.tls_ms > 0 and best.tls_ms > 0) {
+                            const ratio = b.tls_ms / best.tls_ms;
+                            if (ratio >= 1.0) {
+                                tls_part = try std.fmt.allocPrint(arena, "tls {d:.1}× faster ({d:.0} vs {d:.0} ms)", .{ ratio, best.tls_ms, b.tls_ms });
+                            } else {
+                                winning = false;
+                                tls_part = try std.fmt.allocPrint(arena, "tls {d:.1}× slower ({d:.0} vs {d:.0} ms)", .{ 1.0 / ratio, best.tls_ms, b.tls_ms });
+                            }
+                        }
+                        if (b.mbps > 0 and best.mbps > 0) {
+                            const ratio = best.mbps / b.mbps;
+                            if (ratio >= 1.0) {
+                                bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× more ({d:.1} vs {d:.1} MB/s)", .{ ratio, best.mbps, b.mbps });
+                            } else {
+                                winning = false;
+                                bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× less ({d:.1} vs {d:.1} MB/s)", .{ 1.0 / ratio, best.mbps, b.mbps });
+                            }
+                        }
                         if (tls_part != null or bw_part != null) {
-                            try out.writeAll("  \x1b[2m↳ vs dns default");
+                            const color = if (winning) "\x1b[1m\x1b[32m" else "\x1b[1m\x1b[33m";
+                            try out.print("  {s}⚡ pinned vs dns default", .{color});
                             if (tls_part) |p| try out.print(" · {s}", .{p});
                             if (bw_part) |p| try out.print(" · {s}", .{p});
                             try out.writeAll("\x1b[0m\n");
