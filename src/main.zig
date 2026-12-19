@@ -304,6 +304,7 @@ pub fn main(init: std.process.Init) !void {
                         .source = "doh",
                         .status = "failed",
                         .scanned_at = now,
+                        .probed = ips.len,
                         .cdns = cdns,
                         .is_domain = true,
                         .note = try std.fmt.allocPrint(arena, "probe failed ({s})", .{@errorName(err)}),
