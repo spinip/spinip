@@ -486,6 +486,66 @@ pub fn httpsGet(
     return body.items;
 }
 
+/// One edge's answer to "do you serve this domain?", for CDN membership.
+/// Handshakes with the domain's own SNI and fetches `/`. Three verdicts:
+/// true (serves), false (this edge declines the domain — the certificate
+/// does not cover it, the server alerts on the SNI, or the answer is the
+/// CDN's own unknown-domain page), null (no answer — a dead edge says
+/// nothing about the domain).
+pub fn sniProbe(io: Io, arena: std.mem.Allocator, ip: [4]u8, domain: []const u8) ?bool {
+    const c = (tlsConnect(io, arena, ip, domain) catch |err| switch (err) {
+        // The handshake got as far as the certificate: the edge is alive
+        // and does not host the domain. A server-side alert is the same
+        // statement in one round trip (CloudFront does this).
+        error.CertificateHostMismatch, error.TlsAlert => return false,
+        else => return null,
+    }).conn;
+
+    var req_buf: [512]u8 = undefined;
+    const req = std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{domain}) catch {
+        c.stream.close(io);
+        return null;
+    };
+    c.client.writer.writeAll(req) catch {
+        c.stream.close(io);
+        return null;
+    };
+    c.client.writer.flush() catch {
+        c.stream.close(io);
+        return null;
+    };
+    c.net_writer.interface.flush() catch {
+        c.stream.close(io);
+        return null;
+    };
+    c.deadline_reader.deadline = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(3 * std.time.ns_per_s) }), .clock = .awake } };
+
+    var buf: [8 * 1024]u8 = undefined;
+    const n = c.client.reader.readSliceShort(&buf) catch {
+        c.stream.close(io);
+        return null;
+    };
+    c.stream.close(io);
+    if (n == 0) return null;
+
+    const lower = arena.dupe(u8, buf[0..n]) catch return null;
+    for (lower) |*ch| ch.* = std.ascii.toLower(ch.*);
+    if (std.mem.indexOf(u8, lower, " 421 ") != null) return false;
+    if (std.mem.indexOf(u8, lower, " 530 ") != null) return false;
+    const refusals = [_][]const u8{
+        "unknown domain", // fastly: "Fastly error: unknown domain:"
+        "error code: 1", // cloudflare zone errors 1000-1999 (1001 not-a-zone, 1016 origin dns, ...)
+        "error 10", // same pages, short form ("Error 1016")
+        "not part of cloudflare",
+        "nosuchdistribution", // cloudfront XML
+        "we can't connect to the listener", // cloudfront text form
+    };
+    for (refusals) |needle| {
+        if (std.mem.indexOf(u8, lower, needle) != null) return false;
+    }
+    return true;
+}
+
 fn parseColo(headers: []const u8, out: *[16]u8) void {
     // cf-ray: 9f8e7d6c5b4LAX — colo after the last '-'
     if (headerValue(headers, "cf-ray:")) |v| {

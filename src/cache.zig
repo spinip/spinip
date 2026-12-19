@@ -22,6 +22,9 @@ pub const Entry = struct {
     /// The dns-default measurement captured alongside the scan, so `info`
     /// can replay the comparison without probing.
     baseline: ?ProbeResult = null,
+    /// CDNs verified to serve a tested domain — a union across runs, since
+    /// DNS rotation reveals one pool per round. Preset scans leave it empty.
+    on: []const []const u8 = &.{},
 };
 
 pub fn nowSeconds(io: Io) i64 {
