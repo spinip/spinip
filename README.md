@@ -36,9 +36,10 @@ Until `v0.1.0` is tagged, build from source — see below.
 ## Usage
 
 ```sh
-spinip                       # verify every preset and show the winners — reads only
+spinip                       # show the current data: cached rankings per preset, instantly
+spinip info                  # the default, spelled out: instant cache replay, never probes
+spinip check                 # run the verification and show the winners — reads only
 spinip apply                 # pin the winners into /etc/hosts (the only sudo step)
-spinip info                  # show the current data: cached rankings per preset, instantly
 spinip host                  # show the host table: what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
@@ -47,8 +48,9 @@ spinip --force               # rescan everything now, ignoring the cache
 spinip github.com            # probe a domain's own IPs (Milestone 3)
 ```
 
-A bare `spinip` never escalates: it verifies and reports (`check` is the
-default spelled out). Writing hosts is the explicit `apply`, and installing
+A bare `spinip` is `info`: an instant replay of the cached rankings, no
+probing at all. `check` runs the live verification — reads only, never
+escalates. Writing hosts is the explicit `apply`, and installing
 the periodic schedule is the explicit `service start` — both cost one sudo,
 and a run whose pins already match leaves the file (and the sudo prompt)
 untouched. `info` and `host` are instant reads from the cache and

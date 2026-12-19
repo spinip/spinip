@@ -14,10 +14,10 @@ const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
     \\
     \\Usage:
-    \\  spinip                       verify every preset and show the winners — reads only
-    \\  spinip check                 the default, spelled out: run the verification, never writes
+    \\  spinip                       show the current data: cached rankings per preset, instantly
+    \\  spinip info                  the default, spelled out: instant cache replay, never probes
+    \\  spinip check                 run the verification and show the winners — reads only, never writes
     \\  spinip apply                 pin the winners into /etc/hosts (the only sudo step)
-    \\  spinip info                  show the current data: cached rankings per preset, instantly
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
@@ -82,9 +82,9 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    // Bare `spinip` never escalates: it verifies and reports. Writing hosts
-    // is an explicit `run`.
-    var action: Action = .check;
+    // Bare `spinip` is `info`: an instant read of the current data. Probing
+    // is `check`, writing hosts is `apply` — both explicit.
+    var action: Action = .info;
     var force = false;
     var no_cache = false;
     var preset: ?[]const u8 = null;
