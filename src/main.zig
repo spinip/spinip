@@ -770,9 +770,23 @@ fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                     }
                     if (s.baseline) |b| {
                         try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
-                        if (b.tls_ms > 0 and s.rows[0].tls_ms > 0) {
-                            const speedup = b.tls_ms / s.rows[0].tls_ms;
-                            try out.print("  \x1b[2m↳ best {d:.0} ms tls · {d:.1}× faster than the dns default ({d:.0} ms)\x1b[0m\n", .{ s.rows[0].tls_ms, speedup, b.tls_ms });
+                        // The pin is one row, so both comparisons read against
+                        // rank 1 — the IP you actually get — not the per-column
+                        // table minimum.
+                        const best = s.rows[0];
+                        const tls_part: ?[]const u8 = if (b.tls_ms > 0 and best.tls_ms > 0)
+                            try std.fmt.allocPrint(arena, "tls {d:.1}× faster ({d:.0} vs {d:.0} ms)", .{ b.tls_ms / best.tls_ms, best.tls_ms, b.tls_ms })
+                        else
+                            null;
+                        const bw_part: ?[]const u8 = if (b.mbps > 0 and best.mbps > 0)
+                            try std.fmt.allocPrint(arena, "bandwidth {d:.1}× ({d:.1} vs {d:.1} MB/s)", .{ best.mbps / b.mbps, best.mbps, b.mbps })
+                        else
+                            null;
+                        if (tls_part != null or bw_part != null) {
+                            try out.writeAll("  \x1b[2m↳ vs dns default");
+                            if (tls_part) |p| try out.print(" · {s}", .{p});
+                            if (bw_part) |p| try out.print(" · {s}", .{p});
+                            try out.writeAll("\x1b[0m\n");
                         }
                     }
                 } else {
