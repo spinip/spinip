@@ -54,7 +54,7 @@ fn renderPlist(allocator: std.mem.Allocator, exe: []const u8, home: []const u8) 
         \\    <key>ProgramArguments</key>
         \\    <array>
         \\        <string>{s}</string>
-        \\        <string>run</string>
+        \\        <string>apply</string>
         \\    </array>
         \\    <key>EnvironmentVariables</key>
         \\    <dict>
@@ -118,7 +118,7 @@ fn renderServiceUnit(allocator: std.mem.Allocator, exe: []const u8, home: []cons
         \\
         \\[Service]
         \\Type=oneshot
-        \\ExecStart={s} run
+        \\ExecStart={s} apply
         \\Environment=HOME={s}
         \\
     , .{ exe, home });
@@ -194,7 +194,7 @@ fn windows(io: Io, arena: std.mem.Allocator, cmd: Command, out: *Io.Writer) !voi
     const task = "spinip";
     const start_argv = [_][]const u8{
         "schtasks", "/Create", "/F", "/TN", task, "/RL", "HIGHEST", "/RU", "SYSTEM",
-        "/SC",     "HOURLY",  "/MO", "6",     "/TR", try std.fmt.allocPrint(arena, "\"{s}\" run", .{exe}),
+        "/SC",     "HOURLY",  "/MO", "6",     "/TR", try std.fmt.allocPrint(arena, "\"{s}\" apply", .{exe}),
     };
     const end_argv = [_][]const u8{ "schtasks", "/End", "/TN", task };
     const delete_argv = [_][]const u8{ "schtasks", "/Delete", "/F", "/TN", task };
@@ -244,7 +244,7 @@ test "launchd plist carries the run verb, interval, and paths" {
     const plist = try renderPlist(arena, "/usr/local/bin/spinip", "/Users/alice");
     for ([_][]const u8{
         "<string>/usr/local/bin/spinip</string>",
-        "<string>run</string>",
+        "<string>apply</string>",
         "<string>/Users/alice</string>",
         "<integer>21600</integer>",
         "<key>RunAtLoad</key>",
@@ -258,7 +258,7 @@ test "systemd units carry the run verb and interval" {
     const arena = arena_state.allocator();
 
     const svc = try renderServiceUnit(arena, "/usr/local/bin/spinip", "/home/alice");
-    try testing.expect(std.mem.indexOf(u8, svc, "ExecStart=/usr/local/bin/spinip run") != null);
+    try testing.expect(std.mem.indexOf(u8, svc, "ExecStart=/usr/local/bin/spinip apply") != null);
     try testing.expect(std.mem.indexOf(u8, svc, "Environment=HOME=/home/alice") != null);
 
     const tim = try renderTimerUnit(arena, interval_secs);

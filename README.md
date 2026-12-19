@@ -37,7 +37,8 @@ Until `v0.1.0` is tagged, build from source — see below.
 
 ```sh
 spinip                       # verify every preset and show the winners — reads only
-spinip run                   # pin the winners into /etc/hosts (the only sudo step)
+spinip apply                 # pin the winners into /etc/hosts (the only sudo step)
+spinip info                  # list what is currently pinned, straight from /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
 spinip --preset cloudflare   # limit a run to one provider
@@ -45,10 +46,11 @@ spinip --force               # rescan everything now, ignoring the cache
 spinip github.com            # probe a domain's own IPs (Milestone 3)
 ```
 
-A bare `spinip` never escalates: it verifies and reports. Writing hosts is
-the explicit `run`, and installing the periodic schedule is the explicit
-`service start` — both cost one sudo, and a run whose pins already match
-leaves the file (and the sudo prompt) untouched.
+A bare `spinip` never escalates: it verifies and reports (`check` is the
+default spelled out). Writing hosts is the explicit `apply`, and installing
+the periodic schedule is the explicit `service start` — both cost one sudo,
+and a run whose pins already match leaves the file (and the sudo prompt)
+untouched.
 
 Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is

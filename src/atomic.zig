@@ -53,6 +53,14 @@ pub fn cleanHosts(io: Io, arena: std.mem.Allocator) !Outcome {
     return cleanIn(io, arena, etc, std.fs.path.basename(hosts_path));
 }
 
+/// The spinip-tagged lines currently pinned in the hosts file — what
+/// `spinip info` shows. Foreign lines inside the block are skipped.
+pub fn listPins(io: Io, arena: std.mem.Allocator) ![]Entry {
+    var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
+    defer etc.close(io);
+    return pinsIn(io, arena, etc, std.fs.path.basename(hosts_path));
+}
+
 /// Byte range of the spinip block: the first byte of the start-marker line
 /// through the first byte after the end-marker line's newline.
 const Span = struct { start: usize, end: usize };
@@ -136,7 +144,8 @@ fn renderBlock(arena: std.mem.Allocator, entries: []const Entry, preserved: []co
         try buf.append(arena, '\n');
     }
     for (entries) |e| {
-        const line = try std.fmt.allocPrint(arena, "{s:<16} {s:<26} # spinip:{s}{s}\n", .{ e.ip, e.host, e.owner, e.note });
+        const sep: []const u8 = if (e.note.len > 0 and e.note[0] != ' ') " " else "";
+        const line = try std.fmt.allocPrint(arena, "{s:<16} {s:<26} # spinip:{s}{s}{s}\n", .{ e.ip, e.host, e.owner, sep, e.note });
         try buf.appendSlice(arena, line);
     }
     try buf.appendSlice(arena, marker_end ++ "\n");
@@ -180,6 +189,30 @@ fn cleanIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const
     try out.appendSlice(arena, content[span.end..]);
     try storeDirect(io, base_dir, sub_path, try out.toOwnedSlice(arena));
     return .written;
+}
+
+fn pinsIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8) ![]Entry {
+    const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    const span = (try findBlock(content)) orelse return &.{};
+    var out: std.ArrayList(Entry) = .empty;
+    var it = std.mem.splitScalar(u8, content[span.start..span.end], '\n');
+    while (it.next()) |line| {
+        if (isMarkerLine(line, marker_start) or isMarkerLine(line, marker_end)) continue;
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0) continue;
+        const owner = ownerOf(t) orelse continue;
+        var tok = std.mem.tokenizeAny(u8, t, " \t");
+        const ip = tok.next() orelse continue;
+        const host = tok.next() orelse continue;
+        const at = std.mem.indexOf(u8, t, "spinip:") orelse continue;
+        const rest = t[at + "spinip:".len ..];
+        const after = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+        try out.append(arena, .{ .owner = owner, .ip = ip, .host = host, .note = std.mem.trim(u8, rest[after..], " \t") });
+    }
+    return out.toOwnedSlice(arena);
 }
 
 fn storeDirect(io: Io, base_dir: Io.Dir, sub_path: []const u8, content: []const u8) !void {
@@ -314,4 +347,28 @@ test "owner token parsing" {
     try testing.expectEqualStrings("cloudflare", ownerOf("104.16.1.1  speed.cloudflare.com  # spinip:cloudflare tls 130ms") orelse return error.Miss);
     try testing.expect(ownerOf("1.2.3.4 hand.added.example.com") == null);
     try testing.expect(ownerOf("# spinip:") == null);
+}
+
+test "pinsIn reads back owner, host and note, skipping foreign lines" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const entries = [_]Entry{
+        .{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com", .note = "tls 130ms 11.0MB/s SIN" },
+        .{ .owner = "fastly", .ip = "151.101.1.1", .host = "www.fastly.com" },
+    };
+    _ = try writeIn(io, arena, tmp.dir, "hosts", &entries);
+
+    const pins = try pinsIn(io, arena, tmp.dir, "hosts");
+    try testing.expectEqual(@as(usize, 2), pins.len);
+    try testing.expectEqualStrings("cloudflare", pins[0].owner);
+    try testing.expectEqualStrings("104.16.1.1", pins[0].ip);
+    try testing.expectEqualStrings("speed.cloudflare.com", pins[0].host);
+    try testing.expectEqualStrings("tls 130ms 11.0MB/s SIN", pins[0].note);
+    try testing.expectEqualStrings("fastly", pins[1].owner);
+    try testing.expectEqualStrings("", pins[1].note);
 }
