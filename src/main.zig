@@ -28,28 +28,30 @@ const usage =
     \\
     \\Options:
     \\  -h, --help                     show this help
-    \\  -V, --version                  print version
-    \\  -v, --verbose                  full table (default: top 3) and live scan progress
+    \\      --version                  print version
+    \\  -v, --verbose                  the table view: aligned columns, top 3 (default: compact tree)
+    \\  -V, --very-verbose             everything: full table, scan narration, cnames
     \\      --dry-run                  alias of `check`
     \\      --force                    rescan every target now, ignoring the cache
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
     \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
-    \\      --tsv                      extended TSV: `---` sections of `key: value` meta + TSV tables
+    \\      --tsv                      wide TSV: one row per target — preset, top1..3, dns default, on, status
     \\      --tty                      force the human view (default when stdout is a tty)
     \\      --yml                      one YAML document per section
     \\      --json                     one JSON array of section objects
     \\
     \\Output mode defaults to auto: a tty gets the human view, a pipe gets
-    \\the extended TSV. The four flags override auto and are mutually
-    \\exclusive. Scan progress goes to stderr unless the human view is on,
-    \\so piped output stays parseable.
+    \\the wide TSV. The four flags override auto and are mutually
+    \\exclusive. Scan narration is a -V feature and goes to stderr unless
+    \\the human view is on, so piped output stays parseable.
     \\
-    \\The human view stays quiet by default: top 3 rows per ranking, no
-    \\scan narration, and anything that did not answer is said so plainly.
-    \\--verbose shows the full table and narrates the scan; machine modes
-    \\always carry the complete data.
+    \\The human view has three tiers: the default is a compact tree (top 3
+    \\plus the dns default), -v widens to the aligned table, -V adds every
+    \\row and narrates the scan. Output is streaming: each target is
+    \\printed the moment it is measured. Machine modes always carry the
+    \\complete data.
     \\
     \\Runs are incremental: the cached best IP is re-verified with a single
     \\handshake; while it stays healthy nothing is rescanned. If it degraded,
@@ -99,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
     var action: Action = .info;
     var force = false;
     var no_cache = false;
-    var verbose = false;
+    var verbosity: Verbosity = .quiet;
     var presets_buf: [8][]const u8 = undefined;
     var n_presets: usize = 0;
     var config: ?[]const u8 = null;
@@ -116,11 +118,13 @@ pub fn main(init: std.process.Init) !void {
         if (is(arg, "-h") or is(arg, "--help")) {
             try out.writeAll(usage);
             return;
-        } else if (is(arg, "-V") or is(arg, "--version")) {
+        } else if (is(arg, "--version")) {
             try out.writeAll("spinip " ++ version ++ "\n");
             return;
         } else if (is(arg, "-v") or is(arg, "--verbose")) {
-            verbose = true;
+            verbosity = .normal;
+        } else if (is(arg, "-V") or is(arg, "--very-verbose")) {
+            verbosity = .full;
         } else if (is(arg, "--dry-run")) {
             action = .check;
         } else if (is(arg, "--force")) {
@@ -221,11 +225,12 @@ pub fn main(init: std.process.Init) !void {
             };
             var note: []const u8 = "";
             if (outcome == .written and flush.flush(init.io, arena)) note = "resolver cache flushed";
-            const cs = [_]Section{.{ .kind = .status, .phase = "clean", .outcome = switch (outcome) {
+            var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = cache.nowSeconds(init.io) };
+            try emitter.emit(.{ .kind = .status, .phase = "clean", .outcome = switch (outcome) {
                 .written => "written",
                 .unchanged => "unchanged",
-            }, .note = note }};
-            try render(mode, verbose, arena, out, &cs, cache.nowSeconds(init.io));
+            }, .note = note });
+            try emitter.done();
         },
         .info => {
             const targets = targetsFor(arena, presets_buf[0..n_presets]);
@@ -233,13 +238,13 @@ pub fn main(init: std.process.Init) !void {
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
 
-            var sections: std.ArrayList(Section) = .empty;
+            var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = cache.nowSeconds(init.io) };
             for (targets) |def| {
                 var replayed = false;
                 if (home_dir) |hd| {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
                     if (cache.loadAny(init.io, arena, hd, key) catch null) |e| {
-                        try sections.append(arena, .{
+                        try emitter.emit(.{
                             .kind = .ranking,
                             .preset = def.name,
                             .source = "cache",
@@ -251,7 +256,7 @@ pub fn main(init: std.process.Init) !void {
                         replayed = true;
                     }
                 }
-                if (!replayed) try sections.append(arena, .{
+                if (!replayed) try emitter.emit(.{
                     .kind = .ranking,
                     .preset = def.name,
                     .source = "cache",
@@ -259,18 +264,20 @@ pub fn main(init: std.process.Init) !void {
                     .note = "no cached scan yet · spinip check first",
                 });
             }
-            try render(mode, verbose, arena, out, sections.items, cache.nowSeconds(init.io));
+            try emitter.done();
         },
         .host => {
             const pins = atomic.listPins(init.io, arena) catch |err| {
                 std.debug.print("spinip: reading {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
                 std.process.exit(1);
             };
-            const cs = [_]Section{if (pins.len == 0)
-                .{ .kind = .status, .phase = "host", .outcome = "none" }
-            else
-                .{ .kind = .hosts, .phase = "host", .outcome = "pinned", .pins = pins }};
-            try render(mode, verbose, arena, out, &cs, cache.nowSeconds(init.io));
+            var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = cache.nowSeconds(init.io) };
+            if (pins.len == 0) {
+                try emitter.emit(.{ .kind = .status, .phase = "host", .outcome = "none" });
+            } else {
+                try emitter.emit(.{ .kind = .hosts, .phase = "host", .outcome = "pinned", .pins = pins });
+            }
+            try emitter.done();
         },
         .service => try service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out),
         .@"test" => {
@@ -279,14 +286,14 @@ pub fn main(init: std.process.Init) !void {
             defer if (home_dir) |*d| d.close(init.io);
             var discard_buf: [256]u8 = undefined;
             var discarding: Io.Writer.Discarding = .init(&discard_buf);
-            const probe_out = if (verbose) (if (human) out else err_out) else &discarding.writer;
+            const probe_out = if (verbosity == .full) (if (human) out else err_out) else &discarding.writer;
             const now = cache.nowSeconds(init.io);
+            var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
 
-            var sections: std.ArrayList(Section) = .empty;
             for (domains[0..n_domains]) |domain| {
                 try probe_out.print("spinip: resolving {s} over DoH...\n", .{domain});
                 const res = doh.resolveDomain(init.io, arena, domain, probe_out) catch |err| {
-                    try sections.append(arena, .{
+                    try emitter.emit(.{
                         .kind = .ranking,
                         .preset = domain,
                         .source = "doh",
@@ -347,7 +354,7 @@ pub fn main(init: std.process.Init) !void {
                     for (&cidr.presets, 0..) |*p, pi| {
                         if ((onFromSlots[pi] orelse false) or on_cached[pi]) try on_failed.append(arena, p.name);
                     }
-                    try sections.append(arena, .{
+                    try emitter.emit(.{
                         .kind = .ranking,
                         .preset = domain,
                         .source = "doh",
@@ -411,7 +418,7 @@ pub fn main(init: std.process.Init) !void {
                 // membership answer outlives any single DNS round.
                 const key = try std.fmt.allocPrint(arena, "domain:{s}", .{domain});
                 if (!no_cache) saveScan(init, arena, key, results, baseline, on.items);
-                try sections.append(arena, .{
+                try emitter.emit(.{
                     .kind = .ranking,
                     .preset = domain,
                     .source = "doh",
@@ -426,8 +433,8 @@ pub fn main(init: std.process.Init) !void {
                     .aliases = res.aliases,
                 });
             }
-            try sections.append(arena, .{ .kind = .status, .phase = "test", .outcome = "measured" });
-            try render(mode, verbose, arena, out, sections.items, now);
+            try emitter.emit(.{ .kind = .status, .phase = "test", .outcome = "measured" });
+            try emitter.done();
         },
         .apply, .check => {
             if (config != null) {
@@ -444,20 +451,23 @@ pub fn main(init: std.process.Init) !void {
             const now = cache.nowSeconds(init.io);
 
             // The tty view narrates to stdout; machine modes keep stdout pure
-            // data and send the scan narration to stderr instead. Without
-            // --verbose the narration is dropped entirely — quiet by default.
+            // data and send the scan narration to stderr instead. Below -V
+            // the narration is dropped entirely — quiet by default.
             var discard_buf: [256]u8 = undefined;
             var discarding: Io.Writer.Discarding = .init(&discard_buf);
-            const probe_out = if (verbose) (if (human) out else err_out) else &discarding.writer;
+            const probe_out = if (verbosity == .full) (if (human) out else err_out) else &discarding.writer;
 
+            var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
             var sections: std.ArrayList(Section) = .empty;
             var pins: std.ArrayList(atomic.Entry) = .empty;
 
             // Per preset, in table order: a cached ranking is verified, not
             // trusted — one handshake against the cached best decides
             // between instant replay, a walk over the known-good IPs, or a
-            // full rescan. --force skips the cache entirely.
+            // full rescan. --force skips the cache entirely. Each preset is
+            // emitted the moment it settles — streaming, not batched.
             for (targets) |def| {
+                const before = sections.items.len;
                 var entry: ?cache.Entry = null;
                 if (use_cache and !force) {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
@@ -511,12 +521,14 @@ pub fn main(init: std.process.Init) !void {
                         });
                     }
                 }
+                for (sections.items[before..]) |sec| try emitter.emit(sec);
+                sections.shrinkRetainingCapacity(before);
             }
 
             if (action == .check) {
-                try sections.append(arena, .{ .kind = .status, .phase = "check", .outcome = "untouched" });
+                try emitter.emit(.{ .kind = .status, .phase = "check", .outcome = "untouched" });
             } else if (pins.items.len == 0) {
-                try sections.append(arena, .{ .kind = .status, .phase = "hosts", .outcome = "untouched" });
+                try emitter.emit(.{ .kind = .status, .phase = "hosts", .outcome = "untouched" });
             } else {
                 const outcome = atomic.writeHosts(init.io, arena, pins.items) catch |err| {
                     std.debug.print("spinip: writing {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
@@ -524,13 +536,13 @@ pub fn main(init: std.process.Init) !void {
                 };
                 var note: []const u8 = "";
                 if (outcome == .written and flush.flush(init.io, arena)) note = "resolver cache flushed";
-                try sections.append(arena, .{ .kind = .hosts, .phase = "hosts", .outcome = switch (outcome) {
+                try emitter.emit(.{ .kind = .hosts, .phase = "hosts", .outcome = switch (outcome) {
                     .written => "written",
                     .unchanged => "unchanged",
                 }, .pins = pins.items, .note = note });
             }
 
-            try render(mode, verbose, arena, out, sections.items, now);
+            try emitter.done();
         },
     }
 }
@@ -937,12 +949,107 @@ fn rowsFromCache(arena: std.mem.Allocator, results: []const cache.ProbeResult) !
     return rows;
 }
 
-fn render(mode: Mode, verbose: bool, arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section, now: i64) !void {
-    switch (mode) {
-        .tsv => try renderTsv(out, sections),
-        .yml => try renderYml(arena, out, sections),
-        .json => try renderJson(arena, out, sections),
-        .tty => try renderTty(arena, out, sections, now, verbose),
+const Verbosity = enum { quiet, normal, full };
+
+/// Streaming renderer: every section is written — and flushed — the moment
+/// it is produced, so a multi-target run shows each target as it lands
+/// instead of batching everything to the end.
+const Emitter = struct {
+    mode: Mode,
+    verbosity: Verbosity,
+    arena: std.mem.Allocator,
+    out: *Io.Writer,
+    now: i64,
+    n: usize = 0,
+    /// The wide table's header goes out once, before the first ranking row.
+    tsv_table_open: bool = false,
+
+    fn emit(self: *Emitter, s: Section) !void {
+        switch (self.mode) {
+            .tsv => try self.emitTsv(s),
+            .yml => {
+                const one = [1]Section{s};
+                try renderYml(self.arena, self.out, &one);
+            },
+            .json => {
+                // The array brackets and commas live here so each object
+                // streams out as it is produced.
+                if (self.n == 0) try self.out.writeAll("[");
+                if (self.n > 0) try self.out.writeAll(",");
+                const one = [1]Section{s};
+                try renderJsonSection(self.arena, self.out, &one);
+            },
+            .tty => try renderTtySection(self.arena, self.out, s, self.now, self.verbosity),
+        }
+        self.n += 1;
+        self.out.flush() catch {};
+    }
+
+    /// The pipe default is a wide table: one row per target, the top 3
+    /// edges side by side with the dns default, so every target reads as
+    /// a direct comparison. Non-ranking sections keep the `---` meta block.
+    fn emitTsv(self: *Emitter, s: Section) !void {
+        if (s.kind != .ranking) {
+            try renderTsvMeta(self.out, s);
+            return;
+        }
+        if (!self.tsv_table_open) {
+            try self.out.writeAll("preset\ttop1\ttop2\ttop3\tdns\ton\tstatus\n");
+            self.tsv_table_open = true;
+        }
+        const cells = [7][]const u8{
+            s.preset,
+            if (s.rows.len > 0) s.rows[0].ip else "",
+            if (s.rows.len > 1) s.rows[1].ip else "",
+            if (s.rows.len > 2) s.rows[2].ip else "",
+            if (s.baseline) |b| b.ip else "",
+            joinComma(self.arena, s.on) catch "",
+            s.status,
+        };
+        for (cells, 0..) |c, i| {
+            if (i > 0) try self.out.writeAll("\t");
+            try self.out.writeAll(c);
+        }
+        try self.out.writeAll("\n");
+    }
+
+    fn done(self: *Emitter) !void {
+        if (self.mode == .json) {
+            if (self.n == 0) try self.out.writeAll("[");
+            try self.out.writeAll("]\n");
+        }
+        self.out.flush() catch {};
+    }
+};
+
+fn joinComma(arena: std.mem.Allocator, names: []const []const u8) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    for (names, 0..) |nm, i| {
+        if (i > 0) try buf.append(arena, ',');
+        try buf.appendSlice(arena, nm);
+    }
+    return buf.toOwnedSlice(arena);
+}
+
+fn renderTsvMeta(out: *Io.Writer, s: Section) !void {
+    try out.writeAll("---\n");
+    switch (s.kind) {
+        .hosts => {
+            try out.print("phase: {s}\n", .{s.phase});
+            try out.print("outcome: {s}\n", .{s.outcome});
+            if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
+            try out.writeAll("---\nowner\tip\thost\n");
+            for (s.pins) |p| {
+                try out.print("{s}\t{s}\t{s}\n", .{ p.owner, p.ip, p.host });
+            }
+        },
+        .status => {
+            try out.print("phase: {s}\n", .{s.phase});
+            try out.print("outcome: {s}\n", .{s.outcome});
+            if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
+            try out.writeAll("---\n");
+        },
+        .ranking => unreachable,
     }
 }
 
@@ -955,225 +1062,193 @@ fn ageShort(arena: std.mem.Allocator, at: i64, now: i64) ![]const u8 {
 }
 
 /// The tty view renders the same section structure as the machine modes —
-/// extra spacing, highlight and alignment, never different data. Quiet by
-/// default: top 3 rows, no narration; --verbose widens the table back out.
-fn renderTty(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section, now: i64, verbose: bool) !void {
-    for (sections) |s| {
-        try out.writeAll("\n");
-        switch (s.kind) {
-            .ranking => {
-                try out.print("\x1b[1m{s}\x1b[0m", .{s.preset});
-                if (s.rows.len > 0) try out.print(" — top {d} edge IPs", .{s.rows.len});
-                if (s.status.len == 0) {
-                    try out.print(" · {d} candidates probed", .{s.probed});
-                } else if (std.mem.eql(u8, s.status, "ok")) {
-                    try out.print(" · \x1b[32mok\x1b[0m", .{});
-                } else if (std.mem.eql(u8, s.status, "degraded-recovered")) {
-                    try out.print(" · \x1b[33mdegraded → recovered\x1b[0m", .{});
-                } else if (std.mem.eql(u8, s.status, "cached")) {
-                    try out.print(" · \x1b[36mcached\x1b[0m", .{});
-                } else if (std.mem.eql(u8, s.status, "no-data")) {
-                    try out.print(" · \x1b[2mno data\x1b[0m", .{});
+/// extra spacing, highlight and alignment, never different data. Three
+/// tiers: the default is a compact tree (top 3 + dns), -v widens to the
+/// aligned table, -V lists every row.
+fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: i64, verbosity: Verbosity) !void {
+    try out.writeAll("\n");
+    switch (s.kind) {
+        .ranking => {
+            try out.print("\x1b[1m{s}\x1b[0m", .{s.preset});
+            if (s.rows.len > 0) try out.print(" — top {d} edge IPs", .{s.rows.len});
+            if (s.status.len == 0) {
+                try out.print(" · {d} candidates probed", .{s.probed});
+            } else if (std.mem.eql(u8, s.status, "ok")) {
+                try out.writeAll(" · ✅");
+            } else if (std.mem.eql(u8, s.status, "degraded-recovered")) {
+                try out.writeAll(" · ♻️ \x1b[33mdegraded → recovered\x1b[0m");
+            } else if (std.mem.eql(u8, s.status, "cached")) {
+                try out.writeAll(" · 💾 \x1b[36mcached\x1b[0m");
+            } else if (std.mem.eql(u8, s.status, "no-data")) {
+                try out.writeAll(" · \x1b[2m∅ no data\x1b[0m");
+            } else {
+                try out.print(" · ❌ \x1b[31m{s}\x1b[0m", .{s.status});
+            }
+            // Which CDN the resolved IPs belong to is worth saying even
+            // when the probe itself failed — it answers "what is this
+            // site on" without needing a single byte of throughput.
+            if (s.cdns.len > 0) {
+                try out.writeAll(" · via ");
+                for (s.cdns, 0..) |c, idx| {
+                    if (idx > 0) try out.writeAll(", ");
+                    if (s.resolved > 0 or s.probed > 0) {
+                        try out.print("{s} {d}/{d}", .{ c.name, c.count, if (s.resolved > 0) s.resolved else s.probed });
+                    } else {
+                        try out.print("{s} {d}", .{ c.name, c.count });
+                    }
+                }
+            } else if (s.is_domain) {
+                try out.writeAll(" · \x1b[2mno known cdn\x1b[0m");
+            }
+            if (s.on.len > 0) {
+                try out.writeAll(" · 📡 \x1b[1mon\x1b[0m ");
+                for (s.on, 0..) |p, idx| {
+                    if (idx > 0) try out.writeAll(" + ");
+                    try out.writeAll(p);
+                }
+            }
+            if (s.scanned_at > 0) try out.print(" · {s}", .{try ageShort(arena, s.scanned_at, now)});
+            try out.writeAll("\n");
+            if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
+            if (verbosity != .quiet) for (s.aliases) |a| try out.print("  \x1b[2mcname → {s}\x1b[0m\n", .{a});
+            if (s.rows.len == 0) {
+                try out.writeAll("  \x1b[2m∅ no ranked results\x1b[0m\n");
+                return;
+            }
+            if (verbosity == .quiet) {
+                try renderTree(out, s);
+            } else {
+                if (s.is_domain) {
+                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<11} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "cdn", "colo" });
                 } else {
-                    try out.print(" · \x1b[31m{s}\x1b[0m", .{s.status});
+                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
                 }
-                // Which CDN the resolved IPs belong to is worth saying even
-                // when the probe itself failed — it answers "what is this
-                // site on" without needing a single byte of throughput.
-                if (s.cdns.len > 0) {
-                    try out.writeAll(" · via ");
-                    for (s.cdns, 0..) |c, idx| {
-                        if (idx > 0) try out.writeAll(", ");
-                        if (s.resolved > 0 or s.probed > 0) {
-                            try out.print("{s} {d}/{d}", .{ c.name, c.count, if (s.resolved > 0) s.resolved else s.probed });
-                        } else {
-                            try out.print("{s} {d}", .{ c.name, c.count });
-                        }
-                    }
-                } else if (s.is_domain) {
-                    try out.writeAll(" · \x1b[2mno known cdn\x1b[0m");
-                }
-                if (s.on.len > 0) {
-                    try out.writeAll(" · \x1b[1mon \x1b[0m");
-                    for (s.on, 0..) |p, idx| {
-                        if (idx > 0) try out.writeAll(" + ");
-                        try out.writeAll(p);
-                    }
-                }
-                if (s.scanned_at > 0) try out.print(" · {s}", .{try ageShort(arena, s.scanned_at, now)});
-                try out.writeAll("\n");
-                if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
-                for (s.aliases) |a| try out.print("  \x1b[2mcname → {s}\x1b[0m\n", .{a});
-                if (s.rows.len > 0) {
+                const shown = if (verbosity == .full) s.rows.len else @min(3, s.rows.len);
+                for (s.rows[0..shown]) |r| {
                     if (s.is_domain) {
-                        try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<11} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "cdn", "colo" });
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, if (r.cdn.len > 0) r.cdn else "-", r.colo });
                     } else {
-                        try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
                     }
-                    const shown = if (verbose) s.rows.len else @min(3, s.rows.len);
-                    for (s.rows[0..shown]) |r| {
-                        if (s.is_domain) {
-                            try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, if (r.cdn.len > 0) r.cdn else "-", r.colo });
-                        } else {
-                            try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
-                        }
-                    }
-                    if (!verbose and s.rows.len > shown) {
-                        try out.print("  \x1b[2m… {d} more rows · --verbose for the full table\x1b[0m\n", .{s.rows.len - shown});
-                    }
-                    if (s.baseline) |b| {
-                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
-                        // The pin is one row, so both comparisons read against
-                        // rank 1 — the IP you actually get — not the per-column
-                        // table minimum. An axis below 1× is told as "slower",
-                        // never as a fractional "faster".
-                        const best = s.rows[0];
-                        var winning = true;
-                        var tls_part: ?[]const u8 = null;
-                        var bw_part: ?[]const u8 = null;
-                        if (b.tls_ms > 0 and best.tls_ms > 0) {
-                            const ratio = b.tls_ms / best.tls_ms;
-                            if (ratio > 1.05) {
-                                tls_part = try std.fmt.allocPrint(arena, "tls {d:.1}× faster ({d:.0} vs {d:.0} ms)", .{ ratio, best.tls_ms, b.tls_ms });
-                            } else if (ratio < 0.95) {
-                                winning = false;
-                                tls_part = try std.fmt.allocPrint(arena, "tls {d:.1}× slower ({d:.0} vs {d:.0} ms)", .{ 1.0 / ratio, best.tls_ms, b.tls_ms });
-                            } else {
-                                tls_part = try std.fmt.allocPrint(arena, "tls on par ({d:.0} vs {d:.0} ms)", .{ best.tls_ms, b.tls_ms });
-                            }
-                        }
-                        if (b.mbps > 0 and best.mbps > 0) {
-                            const ratio = best.mbps / b.mbps;
-                            if (ratio > 1.05) {
-                                bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× more ({d:.1} vs {d:.1} MB/s)", .{ ratio, best.mbps, b.mbps });
-                            } else if (ratio < 0.95) {
-                                winning = false;
-                                bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× less ({d:.1} vs {d:.1} MB/s)", .{ 1.0 / ratio, best.mbps, b.mbps });
-                            } else {
-                                bw_part = try std.fmt.allocPrint(arena, "bandwidth on par ({d:.1} vs {d:.1} MB/s)", .{ best.mbps, b.mbps });
-                            }
-                        }
-                        if (tls_part != null or bw_part != null) {
-                            const color = if (winning) "\x1b[1m\x1b[32m" else "\x1b[1m\x1b[33m";
-                            // A preset ranking's rank 1 is the pinned IP; a
-                            // domain test pins nothing, so say "best".
-                            const subject = if (s.is_domain) "best" else "pinned";
-                            try out.print("  {s}⚡ {s} vs dns default", .{ color, subject });
-                            if (tls_part) |p| try out.print(" · {s}", .{p});
-                            if (bw_part) |p| try out.print(" · {s}", .{p});
-                            try out.writeAll("\x1b[0m\n");
-                        }
-                    } else {
-                        // No baseline is itself information: say it instead of
-                        // silently dropping the comparison.
-                        try out.writeAll("  \x1b[33m⚠ dns default unavailable · no comparison\x1b[0m\n");
-                    }
+                }
+                if (verbosity != .full and s.rows.len > shown) {
+                    try out.print("  \x1b[2m… {d} more rows · -V for the full table\x1b[0m\n", .{s.rows.len - shown});
+                }
+                if (s.baseline) |b| {
+                    try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
+                }
+            }
+            if (s.baseline != null) {
+                try printVerdict(arena, out, s);
+            } else {
+                // No baseline is itself information: say it instead of
+                // silently dropping the comparison.
+                try out.writeAll("  \x1b[33m⚠️ dns default unavailable · no comparison\x1b[0m\n");
+            }
+        },
+        .hosts => {
+            if (std.mem.eql(u8, s.phase, "host")) {
+                try out.print("📌 \x1b[1mcurrently pinned\x1b[0m · from {s}\n", .{atomic.hosts_path});
+            } else if (std.mem.eql(u8, s.outcome, "written")) {
+                try out.print("✅ pinned into {s} · \x1b[2mspinip clean undoes\x1b[0m\n", .{atomic.hosts_path});
+            } else {
+                try out.print("✅ {s} already holds this run's pins\n", .{atomic.hosts_path});
+            }
+            for (s.pins) |p| {
+                try out.print("  {s:<16} {s:<26} {s:<12} \x1b[2m{s}\x1b[0m\n", .{ p.ip, p.host, p.owner, p.note });
+            }
+            if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
+        },
+        .status => {
+            if (std.mem.eql(u8, s.phase, "check")) {
+                try out.print("✅ check — {s} untouched · \x1b[2mspinip apply to pin\x1b[0m\n", .{atomic.hosts_path});
+            } else if (std.mem.eql(u8, s.phase, "host")) {
+                try out.print("no spinip block in {s} · \x1b[2mspinip apply to pin\x1b[0m\n", .{atomic.hosts_path});
+            } else if (std.mem.eql(u8, s.phase, "clean")) {
+                if (std.mem.eql(u8, s.outcome, "written")) {
+                    try out.print("🧹 removed the spinip block from {s}\n", .{atomic.hosts_path});
                 } else {
-                    try out.writeAll("  \x1b[2m(no ranked results)\x1b[0m\n");
+                    try out.print("no spinip block in {s}\n", .{atomic.hosts_path});
                 }
-            },
-            .hosts => {
-                if (std.mem.eql(u8, s.phase, "host")) {
-                    try out.print("\x1b[1mcurrently pinned\x1b[0m · from {s}\n", .{atomic.hosts_path});
-                } else if (std.mem.eql(u8, s.outcome, "written")) {
-                    try out.print("\x1b[32m✔\x1b[0m pinned into {s} · \x1b[2mspinip clean undoes\x1b[0m\n", .{atomic.hosts_path});
-                } else {
-                    try out.print("\x1b[32m✔\x1b[0m {s} already holds this run's pins\n", .{atomic.hosts_path});
-                }
-                for (s.pins) |p| {
-                    try out.print("  {s:<16} {s:<26} {s:<12} \x1b[2m{s}\x1b[0m\n", .{ p.ip, p.host, p.owner, p.note });
-                }
-                if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
-            },
-            .status => {
-                if (std.mem.eql(u8, s.phase, "check")) {
-                    try out.print("\x1b[32m✔\x1b[0m check — {s} untouched · \x1b[2mspinip apply to pin\x1b[0m\n", .{atomic.hosts_path});
-                } else if (std.mem.eql(u8, s.phase, "host")) {
-                    try out.print("no spinip block in {s} · \x1b[2mspinip apply to pin\x1b[0m\n", .{atomic.hosts_path});
-                } else if (std.mem.eql(u8, s.phase, "clean")) {
-                    if (std.mem.eql(u8, s.outcome, "written")) {
-                        try out.print("\x1b[32m✔\x1b[0m removed the spinip block from {s}\n", .{atomic.hosts_path});
-                    } else {
-                        try out.print("no spinip block in {s}\n", .{atomic.hosts_path});
-                    }
-                } else if (std.mem.eql(u8, s.phase, "test")) {
-                    try out.print("\x1b[32m✔\x1b[0m test — measured live, nothing written\n", .{});
-                } else {
-                    try out.print("⚠ nothing verified — {s} untouched\n", .{atomic.hosts_path});
-                }
-                if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
-            },
-        }
+            } else if (std.mem.eql(u8, s.phase, "test")) {
+                try out.print("🔬 test — measured live, nothing written\n", .{});
+            } else {
+                try out.print("⚠️ nothing verified — {s} untouched\n", .{atomic.hosts_path});
+            }
+            if (s.note.len > 0) try out.print("  \x1b[2m{s}\x1b[0m\n", .{s.note});
+        },
     }
 }
 
-fn renderTsv(out: *Io.Writer, sections: []const Section) !void {
-    for (sections) |s| {
-        try out.writeAll("---\n");
-        switch (s.kind) {
-            .ranking => {
-                try out.print("preset: {s}\n", .{s.preset});
-                try out.print("source: {s}\n", .{s.source});
-                if (s.status.len > 0) try out.print("status: {s}\n", .{s.status});
-                if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
-                if (s.probed > 0) try out.print("probed: {d}\n", .{s.probed});
-                if (s.resolved > 0) try out.print("resolved: {d}\n", .{s.resolved});
-                if (s.on.len > 0) {
-                    try out.writeAll("on: ");
-                    for (s.on, 0..) |p, idx| {
-                        if (idx > 0) try out.writeAll(", ");
-                        try out.writeAll(p);
-                    }
-                    try out.writeAll("\n");
-                }
-                if (s.baseline) |b| try out.print("baseline: {s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
-                if (s.cdns.len > 0) {
-                    try out.writeAll("cdn: ");
-                    for (s.cdns, 0..) |c, idx| {
-                        if (idx > 0) try out.writeAll(", ");
-                        try out.print("{s} {d}", .{ c.name, c.count });
-                    }
-                    try out.writeAll("\n");
-                } else if (s.is_domain) {
-                    try out.writeAll("cdn: none\n");
-                }
-                if (s.aliases.len > 0) {
-                    try out.writeAll("alias: ");
-                    for (s.aliases, 0..) |a, idx| {
-                        if (idx > 0) try out.writeAll(", ");
-                        try out.writeAll(a);
-                    }
-                    try out.writeAll("\n");
-                }
-                if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
-                if (s.is_domain) {
-                    try out.writeAll("---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\tcdn\n");
-                    for (s.rows) |r| {
-                        try out.print("{d}\t{s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\t{s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo, if (r.cdn.len > 0) r.cdn else "-" });
-                    }
-                } else {
-                    try out.writeAll("---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\n");
-                    for (s.rows) |r| {
-                        try out.print("{d}\t{s}\t{d:.2}\t{d:.2}\t{d:.2}\t{s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
-                    }
-                }
-            },
-            .hosts => {
-                try out.print("phase: {s}\n", .{s.phase});
-                try out.print("outcome: {s}\n", .{s.outcome});
-                if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
-                try out.writeAll("---\nowner\tip\thost\n");
-                for (s.pins) |p| {
-                    try out.print("{s}\t{s}\t{s}\n", .{ p.owner, p.ip, p.host });
-                }
-            },
-            .status => {
-                try out.print("phase: {s}\n", .{s.phase});
-                try out.print("outcome: {s}\n", .{s.outcome});
-                if (s.note.len > 0) try out.print("note: {s}\n", .{s.note});
-                try out.writeAll("---\n");
-            },
+/// The default tier: one tree per ranking — the top 3 edges plus the dns
+/// default as leaves under the preset's trunk.
+fn renderTree(out: *Io.Writer, s: Section) !void {
+    const shown = @min(3, s.rows.len);
+    const has_dns = s.baseline != null;
+    const leaves = shown + @as(usize, @intFromBool(has_dns));
+    for (0..leaves) |i| {
+        const branch: []const u8 = if (i + 1 == leaves) "└─" else "├─";
+        if (has_dns and i + 1 == leaves) {
+            const b = s.baseline.?;
+            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {d:>6.1}MB/s {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, b.mbps, b.colo });
+        } else if (i == 0) {
+            const r = s.rows[i];
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {d:>6.1}MB/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
+            if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
+            try out.writeAll("\n");
+        } else {
+            const r = s.rows[i];
+            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {d:>6.1}MB/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
+            if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
+            try out.writeAll("\n");
         }
+    }
+    if (s.rows.len > shown) {
+        try out.print("  \x1b[2m… {d} more edges · -V for the full table\x1b[0m\n", .{s.rows.len - shown});
+    }
+}
+
+/// The pinned-vs-default verdict under every ranking that has a baseline.
+/// The pin is one row, so both comparisons read against rank 1 — the IP
+/// you actually get — not the per-column table minimum. An axis below 1×
+/// is told as "slower", never as a fractional "faster".
+fn printVerdict(arena: std.mem.Allocator, out: *Io.Writer, s: Section) !void {
+    const b = s.baseline.?;
+    const best = s.rows[0];
+    var winning = true;
+    var tls_part: ?[]const u8 = null;
+    var bw_part: ?[]const u8 = null;
+    if (b.tls_ms > 0 and best.tls_ms > 0) {
+        const ratio = b.tls_ms / best.tls_ms;
+        if (ratio > 1.05) {
+            tls_part = try std.fmt.allocPrint(arena, "tls {d:.1}× faster ({d:.0} vs {d:.0} ms)", .{ ratio, best.tls_ms, b.tls_ms });
+        } else if (ratio < 0.95) {
+            winning = false;
+            tls_part = try std.fmt.allocPrint(arena, "tls {d:.1}× slower ({d:.0} vs {d:.0} ms)", .{ 1.0 / ratio, best.tls_ms, b.tls_ms });
+        } else {
+            tls_part = try std.fmt.allocPrint(arena, "tls on par ({d:.0} vs {d:.0} ms)", .{ best.tls_ms, b.tls_ms });
+        }
+    }
+    if (b.mbps > 0 and best.mbps > 0) {
+        const ratio = best.mbps / b.mbps;
+        if (ratio > 1.05) {
+            bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× more ({d:.1} vs {d:.1} MB/s)", .{ ratio, best.mbps, b.mbps });
+        } else if (ratio < 0.95) {
+            winning = false;
+            bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× less ({d:.1} vs {d:.1} MB/s)", .{ 1.0 / ratio, best.mbps, b.mbps });
+        } else {
+            bw_part = try std.fmt.allocPrint(arena, "bandwidth on par ({d:.1} vs {d:.1} MB/s)", .{ best.mbps, b.mbps });
+        }
+    }
+    if (tls_part != null or bw_part != null) {
+        const color = if (winning) "\x1b[1m\x1b[32m" else "\x1b[1m\x1b[33m";
+        // A preset ranking's rank 1 is the pinned IP; a domain test pins
+        // nothing, so say "best".
+        const subject = if (s.is_domain) "best" else "pinned";
+        try out.print("  {s}⚡ {s} vs dns default", .{ color, subject });
+        if (tls_part) |p| try out.print(" · {s}", .{p});
+        if (bw_part) |p| try out.print(" · {s}", .{p});
+        try out.writeAll("\x1b[0m\n");
     }
 }
 
@@ -1277,11 +1352,11 @@ const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f
 const CdnJson = struct { name: []const u8, count: usize };
 const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
 
-fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
+/// Objects only — the array brackets and separators are the Emitter's, so
+/// JSON streams one section at a time like every other mode.
+fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Section) !void {
     const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
-    try out.writeAll("[");
-    for (sections, 0..) |s, i| {
-        if (i > 0) try out.writeAll(",");
+    for (sections) |s| {
         switch (s.kind) {
             .ranking => {
                 const rows = try arena.alloc(RankRowJson, s.rows.len);
@@ -1332,7 +1407,6 @@ fn renderJson(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Secti
             },
         }
     }
-    try out.writeAll("]\n");
 }
 
 fn valueOf(args: []const []const u8, i: *usize, flag: []const u8) ![]const u8 {
@@ -1382,10 +1456,12 @@ test "renderers agree on the section structure" {
     {
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
-        try renderTsv(&buf.writer, &sections);
+        var em = Emitter{ .mode = .tsv, .verbosity = .quiet, .arena = arena, .out = &buf.writer, .now = 0 };
+        for (sections) |s| try em.emit(s);
+        try em.done();
         const text = buf.written();
-        try testing.expect(std.mem.startsWith(u8, text, "---\npreset: example.com\nsource: cache\nstatus: ok\nscanned_at: 1766100000\nprobed: 2\nresolved: 2\non: fastly, cloudflare\nbaseline: 172.64.35.99\t180.20\t190.00\t6.40\tSIN\ncdn: cloudflare 1\nalias: example.com.cdn.cloudflare.net\n---\nrank\tip\ttls_ms\tttfb_ms\tmbps\tcolo\tcdn\n"));
-        try testing.expect(std.mem.indexOf(u8, text, "1\t104.18.39.127\t125.30\t131.00\t11.80\tSIN\tcloudflare\n") != null);
+        try testing.expect(std.mem.startsWith(u8, text, "preset\ttop1\ttop2\ttop3\tdns\ton\tstatus\n"));
+        try testing.expect(std.mem.indexOf(u8, text, "example.com\t104.18.39.127\t\t\t172.64.35.99\tfastly,cloudflare\tok\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "phase: hosts\noutcome: written\n---\nowner\tip\thost\ncloudflare\t104.18.39.127\tspeed.cloudflare.com\n") != null);
         try testing.expect(std.mem.endsWith(u8, text, "---\nphase: check\noutcome: untouched\n---\n"));
     }
@@ -1409,7 +1485,9 @@ test "renderers agree on the section structure" {
     {
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
-        try renderJson(arena, &buf.writer, &sections);
+        var em = Emitter{ .mode = .json, .verbosity = .quiet, .arena = arena, .out = &buf.writer, .now = 0 };
+        for (sections) |s| try em.emit(s);
+        try em.done();
         const text = buf.written();
         try testing.expect(std.mem.startsWith(u8, text, "[{"));
         try testing.expect(std.mem.endsWith(u8, text, "}]\n"));
@@ -1422,6 +1500,31 @@ test "renderers agree on the section structure" {
         try testing.expect(std.mem.indexOf(u8, text, "\"colo\":\"SIN\",\"cdn\":\"cloudflare\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"hosts\",\"outcome\":\"written\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"check\",\"outcome\":\"untouched\"") != null);
+    }
+
+    {
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        var em = Emitter{ .mode = .tty, .verbosity = .quiet, .arena = arena, .out = &buf.writer, .now = 1766100100 };
+        for (sections) |s| try em.emit(s);
+        try em.done();
+        const text = buf.written();
+        try testing.expect(std.mem.indexOf(u8, text, "├─ \x1b[32m\x1b[1m⚡ best\x1b[0m 104.18.39.127") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "└─ \x1b[2m🌐 dns 172.64.35.99") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "⚡ best vs dns default") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "-V for the full table") == null);
+    }
+
+    {
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        var em = Emitter{ .mode = .tty, .verbosity = .normal, .arena = arena, .out = &buf.writer, .now = 1766100100 };
+        for (sections) |s| try em.emit(s);
+        try em.done();
+        const text = buf.written();
+        try testing.expect(std.mem.indexOf(u8, text, "ttfb ms") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "dns 172.64.35.99") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "├─") == null);
     }
 }
 

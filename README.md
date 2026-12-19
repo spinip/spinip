@@ -47,7 +47,7 @@ spinip cloudflare            # a preset name as a plain argument — same as --p
 spinip test github.com hf.co # speedtest: DoH-resolve, find which CDNs serve it, rank the edges
 spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
-spinip -v                    # full table + live scan progress (default: top 3, quiet)
+spinip -v                    # the table view (default: compact tree); -V lists everything live
 ```
 
 A bare `spinip` is `info`: an instant replay of the cached rankings, no
@@ -84,9 +84,12 @@ answers does spinip redo the full ~6000-candidate sweep. The first run (or
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
 the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
-datacenter (colo) each IP landed in. The human view shows the top 3 of
-these by default — `--verbose` widens back to the full table and
-narrates the scan; machine modes always carry the complete data. Every
+datacenter (colo) each IP landed in. The human view has three tiers: the
+default is a compact tree — top 3 edges plus the dns default as leaves
+under each preset — `-v` widens to the aligned table, `-V` lists every
+row and narrates the scan live. Output is streaming: each target is
+printed the moment it is measured. Machine modes always carry the
+complete data. Every
 ranking also carries a **dns baseline**: the first answer the DoH
 resolvers return for the host, measured with the same funnel, printed as
 its own `dns` row so pinned-vs-default reads as a direct comparison —
@@ -109,33 +112,28 @@ SpinIP only ever edits between its own markers and never touches the rest of you
 
 Output defaults to **auto**: a tty gets the human view, a pipe gets the
 machine format. `--tsv` / `--tty` / `--yml` / `--json` override auto
-(mutually exclusive); scan progress goes to stderr except in the tty view,
-so piped output stays parseable.
+(mutually exclusive); scan narration is a `-V` feature and goes to stderr
+except in the tty view, so piped output stays parseable. Output is
+streaming — every target is emitted the moment it settles.
 
-The pipe default is an **extended TSV**: `---` lines split the document
-into sections, each a `key: value` metadata head (provenance: preset,
-source, status, `scanned_at`, `probed`) plus a TSV table. Status sections
-carry metadata only:
+The pipe default is a **wide TSV**: one row per target, the top 3 edges
+side by side with the dns default, so every row reads as a direct
+comparison; `on` carries a domain test's CDN membership. Non-ranking
+sections keep a `---` metadata block:
 
 ```
+preset	top1	top2	top3	dns	on	status
+cloudflare	172.64.50.179	172.64.41.50	172.64.155.173	162.159.140.220		cached
+cdn.jsdelivr.net	151.101.193.229	151.101.1.229	151.101.65.229	151.101.1.229	cloudflare,fastly	
 ---
-preset: cloudflare
-source: cache
-status: ok
-scanned_at: 1797636317
-baseline: 162.159.140.220	397.51	480.80	2.70	FRA
----
-rank	ip	tls_ms	ttfb_ms	mbps	colo
-1	162.159.60.207	320.23	236.84	10.20	SIN
-2	104.18.42.189	223.19	260.25	10.82	SIN
----
-phase: check
-outcome: untouched
+phase: test
+outcome: measured
 ---
 ```
 
 `--yml` emits one YAML document per section, `--json` one JSON array of
-section objects (`spinip --json | jq '.[0].rows[0]'`).
+section objects (`spinip --json | jq '.[0].rows[0]'`) — both stream
+section by section as each target lands.
 
 ## How it works
 
