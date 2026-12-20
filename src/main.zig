@@ -379,6 +379,8 @@ pub fn main(init: std.process.Init) !void {
                 if (entry) |e| {
                     if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out)) |best| {
                         try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
+                        for (sections.items[before..]) |sec| try emitter.emit(sec);
+                        sections.shrinkRetainingCapacity(before);
                         continue;
                     }
                 }
