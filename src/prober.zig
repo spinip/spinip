@@ -380,6 +380,7 @@ const DeadlineReader = struct {
 const HttpShared = struct {
     io: Io,
     host: []const u8,
+    path: []const u8,
     inputs: []const L2,
     results: []Result,
     max_body: u64,
@@ -397,7 +398,7 @@ fn httpWorker(shared: *HttpShared) void {
         if (i >= shared.inputs.len) return;
         _ = arena_state.reset(.retain_capacity);
 
-        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host, shared.max_body) catch blk: {
+        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host, shared.path, shared.max_body) catch blk: {
             // Counted, not printed here: worker threads share no writer, and
             // the summary goes through `progress` so quiet mode stays quiet.
             _ = shared.failed.fetchAdd(1, .monotonic);
@@ -410,7 +411,7 @@ fn failedResult(ip: [4]u8) Result {
     return .{ .ip = ip, .throughput_mbps = 0 };
 }
 
-fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, max_body: u64) !Result {
+fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, path: []const u8, max_body: u64) !Result {
     // tlsConnect guards the handshake with its own deadline; once the
     // request is out the reader's deadline is re-armed to the download
     // window, so slow handshakes on high-RTT links cannot starve the
@@ -421,7 +422,7 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, max_bod
     const t_req = Io.Timestamp.now(io, .awake);
 
     var req_buf: [512]u8 = undefined;
-    const req = getRequest(&req_buf, host, max_body);
+    const req = getRequest(&req_buf, host, path, max_body);
     c.client.writer.writeAll(req) catch return error.WriteFailed;
     // Flushing the TLS writer only lands encrypted records in the stream
     // writer's buffer; the stream writer must be flushed too or the request
@@ -472,11 +473,11 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, max_bod
 }
 
 /// The funnel's GET, with the lite-mode Range header when a cap is set.
-fn getRequest(buf: []u8, host: []const u8, max_body: u64) []const u8 {
+fn getRequest(buf: []u8, host: []const u8, path: []const u8, max_body: u64) []const u8 {
     if (max_body > 0) {
-        return std.fmt.bufPrint(buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nRange: bytes=0-{d}\r\nConnection: close\r\n\r\n", .{ host, max_body - 1 }) catch unreachable;
+        return std.fmt.bufPrint(buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nRange: bytes=0-{d}\r\nConnection: close\r\n\r\n", .{ path, host, max_body - 1 }) catch unreachable;
     }
-    return std.fmt.bufPrint(buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{host}) catch unreachable;
+    return std.fmt.bufPrint(buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{ path, host }) catch unreachable;
 }
 
 /// "HTTP/1.1 200 OK" -> 200; anything unshapely is 0 (no status seen).
@@ -491,8 +492,8 @@ fn parseStatus(line: []const u8) u16 {
 /// same treatment the funnel gives a candidate. This is the baseline path:
 /// what the DNS default would have given you, measured identically. Returns
 /// null when the IP does not answer.
-pub fn measureOne(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8, max_body: u64) ?Result {
-    return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host, max_body) catch null;
+pub fn measureOne(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8, path: []const u8, max_body: u64) ?Result {
+    return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host, path, max_body) catch null;
 }
 
 /// One HTTPS GET with a custom path and Accept header, returning the whole
@@ -646,7 +647,7 @@ fn copyColo(out: *[16]u8, v: []const u8) void {
 /// Full funnel: candidates in, ranked results out (best first). `max_body`
 /// caps the L3 download (lite mode); `dead`, when given, collects every
 /// candidate that fell out, labeled with the layer that dropped it.
-pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u8, concurrency: usize, progress: *Io.Writer, max_body: u64, dead: ?*std.ArrayList(Dead)) ![]Result {
+pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u8, path: []const u8, concurrency: usize, progress: *Io.Writer, max_body: u64, dead: ?*std.ArrayList(Dead)) ![]Result {
     try progress.print("L1 TCP: probing {d} candidates (800 ms timeout)...\n", .{ips.len});
     const l1 = try tcpFunnel(io, arena, ips, concurrency);
     if (l1.len == 0) return error.NoReachableCandidates;
@@ -678,7 +679,7 @@ pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u
         try progress.print("L3 HTTP: downloading 2 s over TLS from top {d}...\n", .{l2.len});
     }
     const results = try arena.alloc(Result, l2.len);
-    var shared = HttpShared{ .io = io, .host = host, .inputs = l2, .results = results, .max_body = max_body };
+    var shared = HttpShared{ .io = io, .host = host, .path = path, .inputs = l2, .results = results, .max_body = max_body };
     const n_threads = @max(1, @min(@min(concurrency, 16), l2.len));
     const threads = try arena.alloc(std.Thread, n_threads);
     var spawned: usize = 0;
@@ -735,12 +736,20 @@ test "headerValue is case-insensitive" {
     try std.testing.expectEqualStrings("abc-LAX", headerValue(h, "cf-ray:").?);
 }
 
-test "getRequest carries a Range header only when capped" {
+test "getRequest asks for the path it was given, and caps only when asked" {
     var buf: [512]u8 = undefined;
-    const full = getRequest(&buf, "example.com", 0);
-    try std.testing.expect(std.mem.indexOf(u8, full, "Range:") == null);
+    const root = getRequest(&buf, "example.com", "/", 0);
+    try std.testing.expect(std.mem.startsWith(u8, root, "GET / HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, root, "Range:") == null);
 
-    const lite = getRequest(&buf, "example.com", lite_body_bytes);
+    // A path is what makes bandwidth measurable: without it every candidate
+    // on a redirecting or erroring root measures 0.0 MB/s.
+    const file = getRequest(&buf, "cdn.jsdelivr.net", "/npm/vue@3/dist/vue.global.js", 0);
+    try std.testing.expect(std.mem.startsWith(u8, file, "GET /npm/vue@3/dist/vue.global.js HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, file, "Host: cdn.jsdelivr.net\r\n") != null);
+
+    const lite = getRequest(&buf, "example.com", "/big.bin", lite_body_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, lite, "GET /big.bin HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, lite, "Range: bytes=0-65535\r\n") != null);
 }
 

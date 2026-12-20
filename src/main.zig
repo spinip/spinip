@@ -8,6 +8,7 @@ const doh = @import("doh.zig");
 const flush = @import("flush.zig");
 const prober = @import("prober.zig");
 const service = @import("service.zig");
+const sites = @import("sites.zig");
 
 const version = "0.1.0";
 
@@ -18,7 +19,9 @@ const usage =
     \\  spinip                       show the current data: cached rankings per preset, instantly
     \\  spinip info                  the default, spelled out: instant cache replay, never probes
     \\  spinip check                 run the verification and show the winners — reads only, never writes
-    \\  spinip test <domain>...      speedtest a site: DoH-resolve it, find which CDNs serve it, rank the answer's edges
+    \\  spinip test <domain|url>...   speedtest a site: DoH-resolve it, find which CDNs serve it, rank the answer's edges
+    \\                                a URL with a path downloads that path, so bandwidth is measurable
+    \\  spinip site                  list the built-in site library: known hosts and a probe path that returns bytes
     \\  spinip apply                 pin the winners into /etc/hosts (the only sudo step)
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
@@ -81,7 +84,7 @@ const usage =
     \\
 ;
 
-const Action = enum { apply, check, clean, service, info, host, @"test" };
+const Action = enum { apply, check, clean, service, info, host, site, @"test" };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -123,6 +126,7 @@ pub fn main(init: std.process.Init) !void {
     const mode_flag = parsed.mode_flag;
     const service_cmd = parsed.service_cmd;
     const domains = parsed.domainSlice();
+    const paths = parsed.pathSlice();
 
     const mode: Mode = mode_flag orelse if (Io.File.stdout().isTty(init.io) catch false) .tty else .tsv;
     const human = mode == .tty;
@@ -190,6 +194,11 @@ pub fn main(init: std.process.Init) !void {
             try emitter.done();
         },
         .service => try service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out),
+        .site => {
+            for (sites.all) |site| {
+                try out.print("{s:<12} {s:<26} {s:<44} {s}\n", .{ site.name, site.host, site.path, site.what });
+            }
+        },
         .@"test" => {
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
@@ -200,12 +209,14 @@ pub fn main(init: std.process.Init) !void {
             const now = cache.nowSeconds(init.io);
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
 
-            for (domains) |domain| {
+            for (domains, 0..) |domain, di| {
+                const path = paths[di];
                 try probe_out.print("spinip: resolving {s} over DoH...\n", .{domain});
                 const res = doh.resolveDomain(init.io, arena, domain, probe_out) catch |err| {
                     try emitter.emit(.{
                         .kind = .ranking,
                         .preset = domain,
+                        .path = path,
                         .source = "doh",
                         .status = "failed",
                         .scanned_at = now,
@@ -258,7 +269,7 @@ pub fn main(init: std.process.Init) !void {
                 {
                     var domain_cache: []const cache.ProbeResult = &.{};
                     if (home_dir) |hd| {
-                        const dkey = try std.fmt.allocPrint(arena, "domain:{s}", .{domain});
+                        const dkey = try std.fmt.allocPrint(arena, "domain:{s}{s}", .{ domain, if (std.mem.eql(u8, path, "/")) "" else path });
                         if (cache.loadAny(init.io, arena, hd, dkey) catch null) |e| {
                             domain_cache = e.results;
                             for (e.on) |nm| {
@@ -288,7 +299,7 @@ pub fn main(init: std.process.Init) !void {
                 const onFromSlots = try arena.dupe(?bool, &slots);
 
                 var dead: std.ArrayList(prober.Dead) = .empty;
-                const results = prober.run(init.io, arena, raced, domain, @min(concurrency, 32), probe_out, max_body, &dead) catch |err| {
+                const results = prober.run(init.io, arena, raced, domain, path, @min(concurrency, 32), probe_out, max_body, &dead) catch |err| {
                     var on_failed: std.ArrayList([]const u8) = .empty;
                     for (&cidr.presets, 0..) |*p, pi| {
                         if ((onFromSlots[pi] orelse false) or on_cached[pi]) try on_failed.append(arena, p.name);
@@ -296,6 +307,7 @@ pub fn main(init: std.process.Init) !void {
                     try emitter.emit(.{
                         .kind = .ranking,
                         .preset = domain,
+                        .path = path,
                         .source = "doh",
                         .status = "failed",
                         .scanned_at = now,
@@ -322,7 +334,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 if (baseline == null and raced.ptr != ips.ptr)
-                    baseline = prober.measureOne(init.io, arena, ips[0], domain, max_body);
+                    baseline = prober.measureOne(init.io, arena, ips[0], domain, path, max_body);
                 const rows = try rowsFromScan(arena, results);
                 // A funnel row is itself membership evidence: it handshook
                 // with this domain's SNI and answered, so its CDN serves it.
@@ -385,6 +397,7 @@ pub fn main(init: std.process.Init) !void {
                 try emitter.emit(.{
                     .kind = .ranking,
                     .preset = domain,
+                    .path = path,
                     .source = "doh",
                     .scanned_at = now,
                     .probed = raced.len,
@@ -541,15 +554,39 @@ fn targetsFor(arena: std.mem.Allocator, names: []const []const u8) []const *cons
     return out.items;
 }
 
-const Positional = enum { preset, domain, invalid };
+const Positional = enum { preset, site, domain, invalid };
 
 /// Bare arguments are either known preset names or domains (anything with a
 /// dot after scheme/path stripping). Preset names never contain a dot, so
 /// the split is unambiguous.
 fn classifyPositional(arg: []const u8) Positional {
     if (cidr.findPreset(arg) != null) return .preset;
+    if (sites.find(arg) != null) return .site;
     if (std.mem.indexOfScalar(u8, stripToDomain(arg), '.') != null) return .domain;
     return .invalid;
+}
+
+/// `https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js` →
+/// `/npm/vue@3/dist/vue.global.js`. A bare host gets "/".
+fn pathOf(arg: []const u8) []const u8 {
+    var s = arg;
+    if (std.mem.startsWith(u8, s, "https://")) {
+        s = s["https://".len..];
+    } else if (std.mem.startsWith(u8, s, "http://")) {
+        s = s["http://".len..];
+    }
+    if (std.mem.indexOfScalar(u8, s, '/')) |slash| return s[slash..];
+    return "/";
+}
+
+/// The path a test downloads: the one the user typed, or the built-in
+/// library's when they typed none — many hosts answer their root with a
+/// redirect or an error page, and every candidate then measures 0.0 MB/s.
+fn resolvePath(arg: []const u8, host: []const u8) []const u8 {
+    const typed = pathOf(arg);
+    if (!std.mem.eql(u8, typed, "/")) return typed;
+    if (sites.findByHost(host)) |site| return site.path;
+    return "/";
 }
 
 /// `https://github.com/org/repo` → `github.com`, so URLs paste cleanly.
@@ -597,6 +634,9 @@ const Parsed = struct {
     mode_flag: ?Mode = null,
     service_cmd: service.Command = .start,
     domains: [64][]const u8 = undefined,
+    /// Request path per domain — what a test downloads. Defaults to "/",
+    /// unless the built-in site library knows a path that returns bytes.
+    paths: [64][]const u8 = undefined,
     n_domains: usize = 0,
     help: bool = false,
     version: bool = false,
@@ -609,6 +649,10 @@ const Parsed = struct {
 
     fn domainSlice(p: *const Parsed) []const []const u8 {
         return p.domains[0..p.n_domains];
+    }
+
+    fn pathSlice(p: *const Parsed) []const []const u8 {
+        return p.paths[0..p.n_domains];
     }
 };
 
@@ -672,6 +716,9 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
         } else if (is(arg, "host") and p.n_domains == 0) {
             p.action = .host;
             p.action_explicit = true;
+        } else if (is(arg, "site") and p.n_domains == 0) {
+            p.action = .site;
+            p.action_explicit = true;
         } else if (is(arg, "clean") and p.n_domains == 0) {
             p.action = .clean;
             p.action_explicit = true;
@@ -697,8 +744,16 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
             switch (classifyPositional(arg)) {
                 // Preset names read as plain arguments: `spinip check cloudflare`.
                 .preset => addPreset(&p.presets, &p.n_presets, cidr.findPreset(arg).?.name),
+                .site => {
+                    const site = sites.find(arg).?;
+                    p.domains[p.n_domains] = site.host;
+                    p.paths[p.n_domains] = site.path;
+                    p.n_domains += 1;
+                },
                 .domain => {
-                    p.domains[p.n_domains] = stripToDomain(arg);
+                    const host = stripToDomain(arg);
+                    p.domains[p.n_domains] = host;
+                    p.paths[p.n_domains] = resolvePath(arg, host);
                     p.n_domains += 1;
                 },
                 .invalid => return missing(errors, &p, "'{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd) nor a domain\n", .{arg}),
@@ -822,7 +877,7 @@ fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr
     var rng = cidr.Rng.seed(seed);
     const cidrs = try cidr.parseAll(arena, def.cidrs);
     const ips = try cidr.sample(arena, cidrs, &rng);
-    const results = try prober.run(init.io, arena, ips, def.host, def.concurrency orelse concurrency, out, max_body, null);
+    const results = try prober.run(init.io, arena, ips, def.host, "/", def.concurrency orelse concurrency, out, max_body, null);
     return .{ .probed = ips.len, .results = results };
 }
 
@@ -921,7 +976,7 @@ fn parseIp4(text: []const u8) ?[4]u8 {
 fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, out: *Io.Writer, max_body: u64) ?prober.Result {
     const res = doh.resolveDomain(init.io, arena, host, out) catch return null;
     if (res.ips.len == 0) return null;
-    return prober.measureOne(init.io, arena, res.ips[0], host, max_body);
+    return prober.measureOne(init.io, arena, res.ips[0], host, "/", max_body);
 }
 
 /// The hosts line for a preset's winner: the pair that was actually
@@ -1034,6 +1089,9 @@ fn baselineFromResult(arena: std.mem.Allocator, r: ?prober.Result) ?Baseline {
 const Section = struct {
     kind: enum { ranking, hosts, status },
     preset: []const u8 = "",
+    /// What a test downloaded from this host. Shown so a 0.0 MB/s ranking
+    /// is never a mystery: the reader sees which path was asked for.
+    path: []const u8 = "",
     source: []const u8 = "",
     status: []const u8 = "",
     scanned_at: i64 = 0,
@@ -1216,6 +1274,7 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
     switch (s.kind) {
         .ranking => {
             try out.print("\x1b[1m{s}\x1b[0m", .{s.preset});
+            if (s.path.len > 0 and !std.mem.eql(u8, s.path, "/")) try out.print(" \x1b[2m{s}\x1b[0m", .{s.path});
             if (s.rows.len > 0) try out.print(" — top {d} edge IPs", .{s.rows.len});
             if (s.status.len == 0) {
                 try out.print(" · {d} candidates probed", .{s.probed});
@@ -1420,6 +1479,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
         switch (s.kind) {
             .ranking => {
                 try out.print("preset: {s}\n", .{try ymlQuote(arena, s.preset)});
+                if (s.path.len > 0 and !std.mem.eql(u8, s.path, "/")) try out.print("path: {s}\n", .{try ymlQuote(arena, s.path)});
                 try out.print("source: {s}\n", .{try ymlQuote(arena, s.source)});
                 if (s.status.len > 0) try out.print("status: {s}\n", .{try ymlQuote(arena, s.status)});
                 if (s.scanned_at > 0) try out.print("scanned_at: {d}\n", .{s.scanned_at});
@@ -1590,9 +1650,50 @@ test "bare arguments classify into presets and domains" {
     try std.testing.expectEqual(Positional.domain, classifyPositional("github.com"));
     try std.testing.expectEqual(Positional.domain, classifyPositional("https://github.com/edwinjhlee/ai"));
     try std.testing.expectEqual(Positional.domain, classifyPositional("http://bunny.net/"));
+    try std.testing.expectEqual(Positional.site, classifyPositional("jsdelivr"));
     try std.testing.expectEqual(Positional.invalid, classifyPositional("run"));
     try std.testing.expectEqualStrings("github.com", stripToDomain("github.com/org"));
     try std.testing.expectEqualStrings("github.com", stripToDomain("https://github.com/edwinjhlee"));
+}
+
+test "a URL keeps its path, and a known host gets one from the library" {
+    // The path is what makes bandwidth measurable: a redirecting or
+    // erroring root leaves every candidate at 0.0 MB/s.
+    try std.testing.expectEqualStrings("/", pathOf("github.com"));
+    try std.testing.expectEqualStrings("/org/repo", pathOf("github.com/org/repo"));
+    try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", pathOf("https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js"));
+    try std.testing.expectEqualStrings("/a?b=c", pathOf("http://example.com/a?b=c"));
+
+    // Typed path wins; a bare known host falls back to the library.
+    try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", resolvePath("cdn.jsdelivr.net", "cdn.jsdelivr.net"));
+    try std.testing.expectEqualStrings("/other.js", resolvePath("cdn.jsdelivr.net/other.js", "cdn.jsdelivr.net"));
+    // An unknown host keeps the root — nothing invented for it.
+    try std.testing.expectEqualStrings("/", resolvePath("example.com", "example.com"));
+}
+
+test "the site library resolves by name and by host" {
+    try std.testing.expectEqualStrings("cdn.jsdelivr.net", sites.find("jsdelivr").?.host);
+    try std.testing.expect(sites.find("jsdelivr").?.body);
+    try std.testing.expect(sites.find("nope") == null);
+    // Only entries that actually return bytes answer a host lookup.
+    try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", sites.findByHost("cdn.jsdelivr.net").?.path);
+    try std.testing.expect(sites.findByHost("download.epicgames.com") == null);
+}
+
+test "test takes a URL, a site name, and site lists the library" {
+    const url = try parseOk(&.{ "spinip", "test", "cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js" });
+    try std.testing.expectEqualStrings("cdn.jsdelivr.net", url.domains[0]);
+    try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", url.paths[0]);
+
+    const named = try parseOk(&.{ "spinip", "test", "jsdelivr" });
+    try std.testing.expectEqualStrings("cdn.jsdelivr.net", named.domains[0]);
+    try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", named.paths[0]);
+
+    const bare = try parseOk(&.{ "spinip", "test", "github.com" });
+    try std.testing.expectEqualStrings("/", bare.paths[0]);
+
+    const list = try parseOk(&.{ "spinip", "site" });
+    try std.testing.expectEqual(Action.site, list.action);
 }
 
 fn parseOk(args: []const []const u8) !Parsed {
