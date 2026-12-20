@@ -67,6 +67,12 @@ jobs:
             set -e
             /x/spinip --version
             timeout 300 /x/spinip check cloudflare --tsv
+            # Cached replay regression: the scan above warms ~/.local/cache, and the
+            # revalidate fast path once skipped the loop-tail emit — a warm
+            # cache printed nothing but the status section.
+            replay="$(timeout 300 /x/spinip check cloudflare --tsv)"
+            printf "%s\n" "$replay"
+            printf "%s\n" "$replay" | grep -q "^cloudflare" || { echo "cached replay lost its ranking"; exit 1; }
             printf "# >>> spinip start >>>\n104.18.42.189 speed.cloudflare.com # spinip:cloudflare\n# <<< spinip end <<<\n" >> /etc/hosts
             /x/spinip clean
             /x/spinip clean
