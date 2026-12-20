@@ -34,6 +34,8 @@ const usage =
     \\      --dry-run                  alias of `check`
     \\      --force                    rescan every target now, ignoring the cache
     \\      --no-cache                 ignore the scan cache (~/.local/cache/spinip)
+    \\      --lite                     metered links: cap every download at the first 64 KiB (bounds a whole scan to a few MB on the wire, whatever the link speed); lite measurements keep their own cache
+    \\      --prefer <name>            domain tests only: race just this provider's candidates (cloudflare | cf | fastly | ...)
     \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor
     \\      --config <path>            provider config (spinip.json)
     \\      --concurrency <n>          max parallel probes (default 128)
@@ -110,9 +112,14 @@ pub fn main(init: std.process.Init) !void {
     const action = parsed.action;
     const force = parsed.force;
     const no_cache = parsed.no_cache;
+    const lite = parsed.lite;
+    const prefer = parsed.prefer;
     const verbosity = parsed.verbosity;
     const config = parsed.config;
     const concurrency = parsed.concurrency;
+    // The lite cap is one number threaded everywhere a download happens, so
+    // candidates and baselines always share one measurement mode.
+    const max_body: u64 = if (lite) prober.lite_body_bytes else 0;
     const mode_flag = parsed.mode_flag;
     const service_cmd = parsed.service_cmd;
     const domains = parsed.domainSlice();
@@ -209,6 +216,34 @@ pub fn main(init: std.process.Init) !void {
                 const ips = res.ips;
                 const cdns = cidr.classifyIps(arena, ips) catch &[_]cidr.CdnMatch{};
 
+                // --prefer narrows the race before it starts; it never
+                // reweights results after the fact, and the via/on answers
+                // below still see the full pool — facts about the domain do
+                // not bend to a preference.
+                var raced = ips;
+                var prefer_note: []const u8 = "";
+                if (prefer) |pname| {
+                    const def = cidr.findPreset(pname).?;
+                    const ranges = cidr.parseAll(arena, def.cidrs) catch &.{};
+                    var kept: std.ArrayList([4]u8) = .empty;
+                    for (ips) |ip| {
+                        var in_ranges = false;
+                        for (ranges) |r| {
+                            if (r.contains(ip)) {
+                                in_ranges = true;
+                                break;
+                            }
+                        }
+                        if (in_ranges) try kept.append(arena, ip);
+                    }
+                    if (kept.items.len > 0) {
+                        raced = kept.items;
+                        prefer_note = try std.fmt.allocPrint(arena, "prefer {s}: kept {d}/{d} candidates", .{ pname, raced.len, ips.len });
+                    } else {
+                        prefer_note = try std.fmt.allocPrint(arena, "prefer {s}: matched none of {d} candidates · ranking all", .{ pname, ips.len });
+                    }
+                }
+
                 // The preset cache already ranks every edge of every CDN —
                 // same machines, same TLS path, so rescanning a whole table
                 // per domain adds nothing. What it cannot answer is
@@ -252,7 +287,8 @@ pub fn main(init: std.process.Init) !void {
                 }
                 const onFromSlots = try arena.dupe(?bool, &slots);
 
-                const results = prober.run(init.io, arena, ips, domain, @min(concurrency, 32), probe_out) catch |err| {
+                var dead: std.ArrayList(prober.Dead) = .empty;
+                const results = prober.run(init.io, arena, raced, domain, @min(concurrency, 32), probe_out, max_body, &dead) catch |err| {
                     var on_failed: std.ArrayList([]const u8) = .empty;
                     for (&cidr.presets, 0..) |*p, pi| {
                         if ((onFromSlots[pi] orelse false) or on_cached[pi]) try on_failed.append(arena, p.name);
@@ -263,7 +299,7 @@ pub fn main(init: std.process.Init) !void {
                         .source = "doh",
                         .status = "failed",
                         .scanned_at = now,
-                        .probed = ips.len,
+                        .probed = raced.len,
                         .resolved = ips.len,
                         .cdns = cdns,
                         .is_domain = true,
@@ -275,7 +311,9 @@ pub fn main(init: std.process.Init) !void {
                 };
                 // The dns default for a domain test is the first DoH answer —
                 // what a resolver hands out first. Its funnel row IS the
-                // baseline when it survived the scan.
+                // baseline when it survived the scan; under --prefer it was
+                // likely filtered out of the race, so measure it separately —
+                // one probe, same cap, and the preference stays comparable.
                 var baseline: ?prober.Result = null;
                 for (results) |r| {
                     if (std.mem.eql(u8, &r.ip, &ips[0])) {
@@ -283,6 +321,8 @@ pub fn main(init: std.process.Init) !void {
                         break;
                     }
                 }
+                if (baseline == null and raced.ptr != ips.ptr)
+                    baseline = prober.measureOne(init.io, arena, ips[0], domain, max_body);
                 const rows = try rowsFromScan(arena, results);
                 // A funnel row is itself membership evidence: it handshook
                 // with this domain's SNI and answered, so its CDN serves it.
@@ -317,16 +357,37 @@ pub fn main(init: std.process.Init) !void {
                 for (&cidr.presets, 0..) |*p, pi| {
                     if (on_flags[pi]) try on.append(arena, p.name);
                 }
+                // Dead candidates, attributed by layer: the SRE half of the
+                // answer. "Node timed out" and "edge refused this SNI" are
+                // different incidents; silence merges them.
+                var failures: std.ArrayList(Failure) = .empty;
+                for (dead.items) |d| {
+                    const ip_buf = try arena.alloc(u8, 16);
+                    try failures.append(arena, .{
+                        .ip = cidr.formatIp4(d.ip, ip_buf),
+                        .stage = switch (d.stage) {
+                            .tcp => "tcp",
+                            .tls => "tls",
+                            .http => "http",
+                        },
+                        .reason = switch (d.stage) {
+                            .tcp => "no answer within the L1 window",
+                            .tls => if (d.sni_refused) "certificate does not cover this SNI" else "handshake refused or timed out",
+                            .http => "handshake ok, answer never produced a first byte",
+                        },
+                    });
+                }
                 // Cached under domain:<name>; `on` unions across runs so the
-                // membership answer outlives any single DNS round.
-                const key = try std.fmt.allocPrint(arena, "domain:{s}", .{domain});
+                // membership answer outlives any single DNS round. Lite runs
+                // keep their own entry.
+                const key = try std.fmt.allocPrint(arena, "domain:{s}{s}", .{ domain, if (lite) "@lite" else "" });
                 if (!no_cache) saveScan(init, arena, key, results, baseline, on.items);
                 try emitter.emit(.{
                     .kind = .ranking,
                     .preset = domain,
                     .source = "doh",
                     .scanned_at = now,
-                    .probed = ips.len,
+                    .probed = raced.len,
                     .resolved = ips.len,
                     .rows = rows,
                     .baseline = baselineFromResult(arena, baseline),
@@ -334,6 +395,8 @@ pub fn main(init: std.process.Init) !void {
                     .is_domain = true,
                     .on = on.items,
                     .aliases = res.aliases,
+                    .failures = failures.items,
+                    .note = prefer_note,
                 });
             }
             try emitter.emit(.{ .kind = .status, .phase = "test", .outcome = "measured" });
@@ -371,22 +434,26 @@ pub fn main(init: std.process.Init) !void {
             // emitted the moment it settles — streaming, not batched.
             for (targets) |def| {
                 const before = sections.items.len;
+                // Lite measurements get their own cache key: a 64 KiB burst
+                // rate and a two-second window rate are different truths
+                // about the same edge, and neither should overwrite the other.
+                const key_suffix: []const u8 = if (lite) "@lite" else "";
                 var entry: ?cache.Entry = null;
                 if (use_cache and !force) {
-                    const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
+                    const key = try std.fmt.allocPrint(arena, "preset:{s}{s}", .{ def.name, key_suffix });
                     entry = cache.loadAny(init.io, arena, home_dir.?, key) catch null;
                 }
                 if (entry) |e| {
-                    if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out)) |best| {
+                    if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out, max_body)) |best| {
                         try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
                         for (sections.items[before..]) |sec| try emitter.emit(sec);
                         sections.shrinkRetainingCapacity(before);
                         continue;
                     }
                 }
-                if (scanPreset(init, arena, def, concurrency, probe_out)) |scan| {
-                    const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
-                    const baseline = measureBaseline(init, arena, def.host, probe_out);
+                if (scanPreset(init, arena, def, concurrency, probe_out, max_body)) |scan| {
+                    const key = try std.fmt.allocPrint(arena, "preset:{s}{s}", .{ def.name, key_suffix });
+                    const baseline = measureBaseline(init, arena, def.host, probe_out, max_body);
                     if (!no_cache) saveScan(init, arena, key, scan.results, baseline, &.{});
                     try sections.append(arena, .{
                         .kind = .ranking,
@@ -516,6 +583,12 @@ const Parsed = struct {
     force: bool = false,
     dry_run: bool = false,
     no_cache: bool = false,
+    /// Cap L3 at the first 64 KiB (metered links); measurements live in
+    /// their own cache namespace.
+    lite: bool = false,
+    /// Restrict a domain test's candidate pool to one provider's ranges.
+    /// Canonical preset name (aliases resolved at parse time).
+    prefer: ?[]const u8 = null,
     verbosity: Verbosity = .quiet,
     presets: [8][]const u8 = undefined,
     n_presets: usize = 0,
@@ -562,6 +635,13 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
             p.force = true;
         } else if (is(arg, "--no-cache")) {
             p.no_cache = true;
+        } else if (is(arg, "--lite")) {
+            p.lite = true;
+        } else if (is(arg, "--prefer")) {
+            const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --prefer\n", .{});
+            const def = cidr.findPreset(v) orelse
+                return missing(errors, &p, "unknown provider '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd)\n", .{v});
+            p.prefer = def.name;
         } else if (is(arg, "--preset")) {
             const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --preset\n", .{});
             const def = cidr.findPreset(v) orelse
@@ -642,6 +722,12 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
     }
     if (p.action == .@"test" and p.n_domains == 0)
         return missing(errors, &p, "test needs at least one domain, e.g. `spinip test github.com`\n", .{});
+    // --prefer narrows a domain test's race; everywhere else it has nothing
+    // to say (a preset already is one provider).
+    if (p.prefer != null and p.n_presets > 0)
+        return missing(errors, &p, "--prefer applies to domain tests; a named preset is already one provider\n", .{});
+    if (p.prefer != null and p.n_domains == 0)
+        return missing(errors, &p, "--prefer applies to domain tests, e.g. `spinip test cdn.jsdelivr.net --prefer cloudflare`\n", .{});
     return p;
 }
 
@@ -730,13 +816,13 @@ fn membershipWorker(sh: *MembershipShared, idx: usize) void {
     sh.slots[idx] = if (serves) true else if (refused) false else null;
 }
 
-fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, concurrency: u16, out: *Io.Writer) !Scan {
+fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, concurrency: u16, out: *Io.Writer, max_body: u64) !Scan {
     var seed: [8]u8 = undefined;
     init.io.random(&seed);
     var rng = cidr.Rng.seed(seed);
     const cidrs = try cidr.parseAll(arena, def.cidrs);
     const ips = try cidr.sample(arena, cidrs, &rng);
-    const results = try prober.run(init.io, arena, ips, def.host, def.concurrency orelse concurrency, out);
+    const results = try prober.run(init.io, arena, ips, def.host, def.concurrency orelse concurrency, out, max_body, null);
     return .{ .probed = ips.len, .results = results };
 }
 
@@ -753,6 +839,7 @@ fn revalidatePreset(
     entry_in: cache.Entry,
     sections: *std.ArrayList(Section),
     probe_out: *Io.Writer,
+    max_body: u64,
 ) !?cache.ProbeResult {
     var entry = entry_in;
     if (entry.results.len == 0) return null;
@@ -760,7 +847,7 @@ fn revalidatePreset(
     // measured) self-heals here: one DoH lookup plus one probe, far short
     // of a rescan — otherwise the comparison would wait for a --force.
     if (entry.baseline == null) {
-        if (measureBaseline(init, arena, def.host, probe_out)) |b| {
+        if (measureBaseline(init, arena, def.host, probe_out, max_body)) |b| {
             entry.baseline = toCacheResult(arena, b);
             cache.save(init.io, arena, home_dir, entry) catch |err| {
                 std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
@@ -831,10 +918,10 @@ fn parseIp4(text: []const u8) ?[4]u8 {
 /// given the same handshake + download treatment as the funnel. DoH
 /// bypasses /etc/hosts, so the number stays honest even when the host is
 /// already pinned.
-fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, out: *Io.Writer) ?prober.Result {
+fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, out: *Io.Writer, max_body: u64) ?prober.Result {
     const res = doh.resolveDomain(init.io, arena, host, out) catch return null;
     if (res.ips.len == 0) return null;
-    return prober.measureOne(init.io, arena, res.ips[0], host);
+    return prober.measureOne(init.io, arena, res.ips[0], host, max_body);
 }
 
 /// The hosts line for a preset's winner: the pair that was actually
@@ -855,6 +942,7 @@ fn toCacheResult(arena: std.mem.Allocator, r: prober.Result) ?cache.ProbeResult 
         .ttfb_ms = r.ttfb_ms,
         .throughput_mbps = r.throughput_mbps,
         .colo = arena.dupe(u8, r.coloSlice()) catch return null,
+        .http_status = r.http_status,
     };
 }
 
@@ -895,6 +983,8 @@ const Row = struct {
     colo: []const u8,
     /// Which preset table this edge belongs to (domain rankings only).
     cdn: []const u8 = "",
+    /// HTTP status-line code; 0 = no status was seen.
+    http: u16 = 0,
 };
 
 /// The dns default, shown as its own row next to a ranking so the
@@ -905,6 +995,14 @@ const Baseline = struct {
     ttfb_ms: f64,
     mbps: f64,
     colo: []const u8,
+    http: u16 = 0,
+};
+
+/// A candidate that died in the funnel, with the layer that watched it die.
+const Failure = struct {
+    ip: []const u8,
+    stage: []const u8,
+    reason: []const u8,
 };
 
 fn baselineFromCache(p: ?cache.ProbeResult) ?Baseline {
@@ -914,6 +1012,7 @@ fn baselineFromCache(p: ?cache.ProbeResult) ?Baseline {
         .ttfb_ms = b.ttfb_ms,
         .mbps = b.throughput_mbps,
         .colo = b.colo,
+        .http = b.http_status,
     } else null;
 }
 
@@ -926,6 +1025,7 @@ fn baselineFromResult(arena: std.mem.Allocator, r: ?prober.Result) ?Baseline {
         .ttfb_ms = res.ttfb_ms,
         .mbps = res.throughput_mbps,
         .colo = arena.dupe(u8, res.coloSlice()) catch return null,
+        .http = res.http_status,
     };
 }
 
@@ -952,6 +1052,9 @@ const Section = struct {
     /// CNAME chain names from the DoH answer — they name the pool this
     /// resolution landed on.
     aliases: []const []const u8 = &.{},
+    /// Candidates that died, labeled with the layer that dropped them
+    /// (domain tests — the pool is small enough that every member matters).
+    failures: []const Failure = &.{},
     phase: []const u8 = "",
     outcome: []const u8 = "",
     pins: []const atomic.Entry = &.{},
@@ -970,6 +1073,7 @@ fn rowsFromScan(arena: std.mem.Allocator, results: []const prober.Result) ![]Row
             .ttfb_ms = r.ttfb_ms,
             .mbps = r.throughput_mbps,
             .colo = try arena.dupe(u8, r.coloSlice()),
+            .http = r.http_status,
         };
     }
     return rows;
@@ -985,6 +1089,7 @@ fn rowsFromCache(arena: std.mem.Allocator, results: []const cache.ProbeResult) !
             .ttfb_ms = r.ttfb_ms,
             .mbps = r.throughput_mbps,
             .colo = r.colo,
+            .http = r.http_status,
         };
     }
     return rows;
@@ -1178,6 +1283,9 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                 if (s.baseline) |b| {
                     try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
                 }
+                for (s.failures) |f| {
+                    try out.print("  \x1b[2m✗ {s:<16} {s}: {s}\x1b[0m\n", .{ f.ip, f.stage, f.reason });
+                }
             }
             if (s.baseline != null) {
                 try printVerdict(arena, out, s);
@@ -1325,8 +1433,8 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                     }
                     try out.writeAll("]\n");
                 }
-                if (s.baseline) |b| try out.print("baseline: {{ ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s} }}\n", .{
-                    try ymlQuote(arena, b.ip), b.tls_ms, b.ttfb_ms, b.mbps, try ymlQuote(arena, b.colo),
+                if (s.baseline) |b| try out.print("baseline: {{ ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s}, http: {d} }}\n", .{
+                    try ymlQuote(arena, b.ip), b.tls_ms, b.ttfb_ms, b.mbps, try ymlQuote(arena, b.colo), b.http,
                 });
                 if (s.cdns.len > 0) {
                     try out.writeAll("cdn: [");
@@ -1347,18 +1455,26 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
                     try out.writeAll("]\n");
                 }
                 if (s.note.len > 0) try out.print("note: {s}\n", .{try ymlQuote(arena, s.note)});
+                if (s.failures.len > 0) {
+                    try out.writeAll("failures:\n");
+                    for (s.failures) |f| {
+                        try out.print("  - {{ ip: {s}, stage: {s}, reason: {s} }}\n", .{
+                            try ymlQuote(arena, f.ip), try ymlQuote(arena, f.stage), try ymlQuote(arena, f.reason),
+                        });
+                    }
+                }
                 if (s.rows.len == 0) {
                     try out.writeAll("rows: []\n");
                 } else {
                     try out.writeAll("rows:\n");
                     for (s.rows) |r| {
                         if (s.is_domain) {
-                            try out.print("  - {{ rank: {d}, ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s}, cdn: {s} }}\n", .{
-                                r.rank, try ymlQuote(arena, r.ip), r.tls_ms, r.ttfb_ms, r.mbps, try ymlQuote(arena, r.colo), try ymlQuote(arena, if (r.cdn.len > 0) r.cdn else "-"),
+                            try out.print("  - {{ rank: {d}, ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s}, http: {d}, cdn: {s} }}\n", .{
+                                r.rank, try ymlQuote(arena, r.ip), r.tls_ms, r.ttfb_ms, r.mbps, try ymlQuote(arena, r.colo), r.http, try ymlQuote(arena, if (r.cdn.len > 0) r.cdn else "-"),
                             });
                         } else {
-                            try out.print("  - {{ rank: {d}, ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s} }}\n", .{
-                                r.rank, try ymlQuote(arena, r.ip), r.tls_ms, r.ttfb_ms, r.mbps, try ymlQuote(arena, r.colo),
+                            try out.print("  - {{ rank: {d}, ip: {s}, tls_ms: {d:.2}, ttfb_ms: {d:.2}, mbps: {d:.2}, colo: {s}, http: {d} }}\n", .{
+                                r.rank, try ymlQuote(arena, r.ip), r.tls_ms, r.ttfb_ms, r.mbps, try ymlQuote(arena, r.colo), r.http,
                             });
                         }
                     }
@@ -1388,8 +1504,9 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
     }
 }
 
-const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, cdn: ?[]const u8 = null };
-const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8 };
+const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
+const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16 };
+const FailureJson = struct { ip: []const u8, stage: []const u8, reason: []const u8 };
 const CdnJson = struct { name: []const u8, count: usize };
 const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
 
@@ -1402,7 +1519,7 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
             .ranking => {
                 const rows = try arena.alloc(RankRowJson, s.rows.len);
                 for (s.rows, 0..) |r, j| {
-                    rows[j] = .{ .rank = r.rank, .ip = r.ip, .tls_ms = r.tls_ms, .ttfb_ms = r.ttfb_ms, .mbps = r.mbps, .colo = r.colo, .cdn = if (s.is_domain and r.cdn.len > 0) r.cdn else null };
+                    rows[j] = .{ .rank = r.rank, .ip = r.ip, .tls_ms = r.tls_ms, .ttfb_ms = r.ttfb_ms, .mbps = r.mbps, .colo = r.colo, .http = r.http, .cdn = if (s.is_domain and r.cdn.len > 0) r.cdn else null };
                 }
                 try std.json.Stringify.value(.{
                     .preset = s.preset,
@@ -1418,7 +1535,13 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
                         .ttfb_ms = b.ttfb_ms,
                         .mbps = b.mbps,
                         .colo = b.colo,
+                        .http = b.http,
                     } else @as(?BaselineJson, null),
+                    .failures = if (s.failures.len > 0) blk: {
+                        const arr = try arena.alloc(FailureJson, s.failures.len);
+                        for (s.failures, 0..) |f, j| arr[j] = .{ .ip = f.ip, .stage = f.stage, .reason = f.reason };
+                        break :blk arr;
+                    } else @as(?[]const FailureJson, null),
                     .cdn = if (s.is_domain) blk: {
                         const arr = try arena.alloc(CdnJson, s.cdns.len);
                         for (s.cdns, 0..) |c, j| arr[j] = .{ .name = c.name, .count = c.count };
@@ -1564,6 +1687,21 @@ test "malformed command lines are rejected with a reason" {
     try parseReject(a, &.{ "spinip", "run" }, "neither a preset");
 }
 
+test "--lite and --prefer parse, and refuse the wrong homes" {
+    const p1 = try parseOk(&.{ "spinip", "test", "cdn.jsdelivr.net", "--lite" });
+    try std.testing.expect(p1.lite);
+
+    const p2 = try parseOk(&.{ "spinip", "test", "cdn.jsdelivr.net", "--prefer", "cf" });
+    try std.testing.expectEqualStrings("cloudflare", p2.prefer.?);
+    try std.testing.expect(!p2.lite);
+
+    const a = std.testing.allocator;
+    try parseReject(a, &.{ "spinip", "check", "cloudflare", "--prefer", "fastly" }, "a named preset is already one provider");
+    try parseReject(a, &.{ "spinip", "--prefer", "cloudflare" }, "applies to domain tests");
+    try parseReject(a, &.{ "spinip", "test", "cdn.jsdelivr.net", "--prefer", "akamai" }, "unknown provider 'akamai'");
+    try parseReject(a, &.{ "spinip", "--prefer" }, "missing value for --prefer");
+}
+
 const testing = std.testing;
 
 test "renderers agree on the section structure" {
@@ -1573,10 +1711,12 @@ test "renderers agree on the section structure" {
 
     const sections = [_]Section{
         .{ .kind = .ranking, .preset = "example.com", .source = "cache", .status = "ok", .scanned_at = 1766100000, .rows = &.{
-            .{ .rank = 1, .ip = "104.18.39.127", .tls_ms = 125.3, .ttfb_ms = 131, .mbps = 11.8, .colo = "SIN", .cdn = "cloudflare" },
-        }, .baseline = .{ .ip = "172.64.35.99", .tls_ms = 180.2, .ttfb_ms = 190.0, .mbps = 6.4, .colo = "SIN" }, .cdns = &.{
+            .{ .rank = 1, .ip = "104.18.39.127", .tls_ms = 125.3, .ttfb_ms = 131, .mbps = 11.8, .colo = "SIN", .http = 200, .cdn = "cloudflare" },
+        }, .baseline = .{ .ip = "172.64.35.99", .tls_ms = 180.2, .ttfb_ms = 190.0, .mbps = 6.4, .colo = "SIN", .http = 200 }, .failures = &.{
+            .{ .ip = "23.111.9.5", .stage = "tls", .reason = "refused: cert is for cdn.example.net (SNI mismatch)" },
+        }, .cdns = &.{
             .{ .name = "cloudflare", .count = 1 },
-        }, .is_domain = true, .resolved = 2, .probed = 2, .on = &.{ "fastly", "cloudflare" }, .aliases = &.{"example.com.cdn.cloudflare.net"} },
+        }, .is_domain = true, .resolved = 3, .probed = 2, .on = &.{ "fastly", "cloudflare" }, .aliases = &.{"example.com.cdn.cloudflare.net"} },
         .{ .kind = .hosts, .phase = "hosts", .outcome = "written", .pins = &.{
             .{ .owner = "cloudflare", .ip = "104.18.39.127", .host = "speed.cloudflare.com" },
         } },
@@ -1602,12 +1742,13 @@ test "renderers agree on the section structure" {
         try renderYml(arena, &buf.writer, &sections);
         const text = buf.written();
         try testing.expect(std.mem.indexOf(u8, text, "---\npreset: \"example.com\"\nsource: \"cache\"\nstatus: \"ok\"\nscanned_at: 1766100000\n") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "resolved: 2\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "resolved: 3\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "on: [\"fastly\", \"cloudflare\"]\n") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "baseline: { ip: \"172.64.35.99\", tls_ms: 180.20, ttfb_ms: 190.00, mbps: 6.40, colo: \"SIN\" }\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "baseline: { ip: \"172.64.35.99\", tls_ms: 180.20, ttfb_ms: 190.00, mbps: 6.40, colo: \"SIN\", http: 200 }\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "failures:\n  - { ip: \"23.111.9.5\", stage: \"tls\", reason: \"refused: cert is for cdn.example.net (SNI mismatch)\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "cdn: [{ name: \"cloudflare\", count: 1 }]\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "aliases: [\"example.com.cdn.cloudflare.net\"]\n") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "  - { rank: 1, ip: \"104.18.39.127\", tls_ms: 125.30, ttfb_ms: 131.00, mbps: 11.80, colo: \"SIN\", cdn: \"cloudflare\" }\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "  - { rank: 1, ip: \"104.18.39.127\", tls_ms: 125.30, ttfb_ms: 131.00, mbps: 11.80, colo: \"SIN\", http: 200, cdn: \"cloudflare\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "  - { owner: \"cloudflare\", ip: \"104.18.39.127\", host: \"speed.cloudflare.com\" }\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "phase: \"check\"\noutcome: \"untouched\"\n") != null);
     }
@@ -1622,12 +1763,13 @@ test "renderers agree on the section structure" {
         try testing.expect(std.mem.startsWith(u8, text, "[{"));
         try testing.expect(std.mem.endsWith(u8, text, "}]\n"));
         try testing.expect(std.mem.indexOf(u8, text, "\"preset\":\"example.com\"") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "\"resolved\":2") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"resolved\":3") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"on\":[\"fastly\",\"cloudflare\"]") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"baseline\":{\"ip\":\"172.64.35.99\",\"tls_ms\":180.2") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"failures\":[{\"ip\":\"23.111.9.5\",\"stage\":\"tls\",\"reason\":\"refused: cert is for cdn.example.net (SNI mismatch)\"}]") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"cdn\":[{\"name\":\"cloudflare\",\"count\":1}]") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"aliases\":[\"example.com.cdn.cloudflare.net\"]") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "\"colo\":\"SIN\",\"cdn\":\"cloudflare\"") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "\"colo\":\"SIN\",\"http\":200,\"cdn\":\"cloudflare\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"hosts\",\"outcome\":\"written\"") != null);
         try testing.expect(std.mem.indexOf(u8, text, "\"phase\":\"check\",\"outcome\":\"untouched\"") != null);
     }

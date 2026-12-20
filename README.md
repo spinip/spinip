@@ -45,6 +45,8 @@ spinip cloudflare            # a preset name as a plain argument — same as --p
 spinip test github.com hf.co # speedtest: DoH-resolve, find which CDNs serve it, rank the edges
 spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
+spinip check --lite          # metered link: cap every download at the first 64 KiB
+spinip test cdn.jsdelivr.net --prefer cloudflare   # race just one provider's candidates
 spinip -v                    # the table view (default: compact tree); -V lists everything live
 ```
 
@@ -72,6 +74,30 @@ answer additionally **unions across runs** in the per-domain cache, so a
 branch one run missed still shows up later. It is read-only and never
 touches `/etc/hosts`; typing a bare domain without a verb
 (`spinip github.com`) routes into it.
+
+Two flags tune what a run measures:
+
+- **`--lite`** caps every download at the first 64 KiB (`Range: bytes=0-65535`),
+  for metered links. The full L3 fetch is the only traffic heavyweight — with a
+  couple of 20 MB/s edges in the top 15, one scan can burn 100–300 MB. Lite
+  bounds the whole scan to a few MB on the wire whatever the link speed, and
+  TLS/TTFB are enough to catch the cross-ocean detours metered users actually
+  suffer. The dns baseline is measured under the same cap so the comparison
+  stays honest, and lite results keep their own `@lite` cache — burst-rate
+  measurements never mix with 2-second-window ones.
+- **`--prefer <cdn>`** (domain tests only) narrows the race to one provider's
+  candidates before the funnel — `spinip test cdn.jsdelivr.net --prefer
+  cloudflare` when your resolver handed you the other family. It filters, never
+  reweights: the `on`/`cdn` answers still see the full pool, and a match of
+  zero falls back to ranking all candidates with a note saying so.
+
+Every ranking row also carries the **HTTP status** the edge returned, and a
+domain test's dead candidates are attributed by layer — `tcp` (no answer in
+the L1 window), `tls` (handshake refused or timed out; a certificate that
+does not cover the SNI is called out as such), `http` (handshake ok, no first
+byte). For an SRE staring at a status page that is all green, that is the
+difference between "the node is timing out" and "the edge declines this
+domain" — different incidents, different fixes.
 
 Runs are incremental: for each provider in table order, the cached best IP
 is re-verified with a single handshake — while it stays healthy nothing is
@@ -163,6 +189,16 @@ zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows
 
 Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all six targets (macOS / Linux / Windows × amd64 / arm64) via [`.github/workflows/release.yml`](.github/workflows/release.yml), packages them as `.tar.xz` (`.zip` on Windows) with `.sha256` sidecars, and publishes bilingual release notes from [`changelog/`](changelog/).
 
+## CI/CD pre-step
+
+When a build runner's network is the flaky part, pin its edges before the
+heavy pulls — a rescanned runner keeps its pins, so the sudo prompt (and the
+hosts write) only happen when something actually changed:
+
+```yaml
+- run: sudo spinip apply || true   # pin the fastest edges before npm install / docker pull
+```
+
 ## Roadmap
 
 - [x] M1 — probe funnel: `spinip --dry-run --preset <name>` prints a real ranking
@@ -170,6 +206,7 @@ Releases are cut by pushing a `v*` tag — one Ubuntu runner `zig build`s all si
 - [x] M3a — `spinip test <domain>...`: DoH aggregation across public resolvers + ranking
 - [ ] M3b — fast health check, `--config`, pinning bare domains
 - [x] M4 — v0.1.0 release
+- [x] M5 — `--lite` metered mode, `--prefer` provider filter, HTTP status + failure attribution
 
 ## License
 

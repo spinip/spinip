@@ -13,6 +13,9 @@ pub const ProbeResult = struct {
     ttfb_ms: f64 = 0,
     throughput_mbps: f64 = 0,
     colo: []const u8 = "",
+    /// HTTP status-line code; 0 = none seen. Absent in caches written
+    /// before it existed, which parse as 0.
+    http_status: u16 = 0,
 };
 
 pub const Entry = struct {

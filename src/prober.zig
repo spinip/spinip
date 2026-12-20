@@ -17,6 +17,21 @@ const tcp_connect_timeout_ns: u64 = 800 * std.time.ns_per_ms;
 const tls_connect_timeout_ns: u64 = 3 * std.time.ns_per_s;
 const http_total_ns: u64 = 2 * std.time.ns_per_s;
 
+/// The lite-mode L3 cap: first 64 KiB via a real Range header. Whole-scan
+/// traffic stays under ~1.5 MB even with a full top-15 funnel.
+pub const lite_body_bytes: u64 = 64 * 1024;
+
+/// A candidate that died somewhere in the funnel, labeled with the layer
+/// that watched it die — the SRE answer to "node timed out" vs "edge
+/// refused this SNI".
+pub const Dead = struct {
+    ip: [4]u8,
+    stage: enum { tcp, tls, http },
+    /// The TLS layer can tell refusals from timeouts: the certificate did
+    /// not cover the SNI (or the server alerted mid-handshake).
+    sni_refused: bool = false,
+};
+
 pub const Result = struct {
     ip: [4]u8,
     rtt_ms: f64 = 0,
@@ -24,6 +39,8 @@ pub const Result = struct {
     ttfb_ms: f64 = 0,
     throughput_mbps: f64 = 0,
     colo: [16]u8 = @splat(0),
+    /// Status-line code; 0 = the answer never got far enough to have one.
+    http_status: u16 = 0,
 
     pub fn coloSlice(r: *const Result) []const u8 {
         return std.mem.sliceTo(&r.colo, 0);
@@ -231,6 +248,7 @@ const TlsShared = struct {
     io: Io,
     ips: []const [4]u8,
     results: []?f64,
+    errors: []?anyerror,
     host: []const u8,
     next: std.atomic.Value(usize) = .init(0),
 };
@@ -245,8 +263,9 @@ fn tlsWorker(shared: *TlsShared) void {
         if (i >= shared.ips.len) return;
         _ = arena_state.reset(.retain_capacity);
 
-        const hs = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch {
+        const hs = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch |err| {
             shared.results[i] = null;
+            shared.errors[i] = err;
             continue;
         };
         hs.conn.stream.close(shared.io);
@@ -256,12 +275,23 @@ fn tlsWorker(shared: *TlsShared) void {
 
 pub const L2 = struct { ip: [4]u8, tls_ms: f64 };
 
-pub fn tlsFunnel(io: Io, arena: std.mem.Allocator, survivors: []const L1, host: []const u8, concurrency: usize) ![]L2 {
+/// A TLS refusal the client can distinguish from a timeout: the certificate
+/// does not cover the SNI, or the server alerted mid-handshake.
+fn isSniRefusal(err: ?anyerror) bool {
+    return switch (err orelse return false) {
+        error.CertificateHostMismatch => true,
+        else => false,
+    };
+}
+
+pub fn tlsFunnel(io: Io, arena: std.mem.Allocator, survivors: []const L1, host: []const u8, concurrency: usize, dead: ?*std.ArrayList(Dead)) ![]L2 {
     const ips = try arena.alloc([4]u8, survivors.len);
     const results = try arena.alloc(?f64, survivors.len);
+    const errors = try arena.alloc(?anyerror, survivors.len);
+    @memset(errors, null);
     for (survivors, ips) |s, *ip| ip.* = s.ip;
 
-    var shared = TlsShared{ .io = io, .ips = ips, .results = results, .host = host };
+    var shared = TlsShared{ .io = io, .ips = ips, .results = results, .errors = errors, .host = host };
     const n_threads = @max(1, @min(@min(concurrency, 64), ips.len));
     const threads = try arena.alloc(std.Thread, n_threads);
     var spawned: usize = 0;
@@ -273,8 +303,11 @@ pub fn tlsFunnel(io: Io, arena: std.mem.Allocator, survivors: []const L1, host: 
     for (threads[0..spawned]) |*t| t.join();
 
     var out: std.ArrayList(L2) = .empty;
-    for (results, ips) |r, ip| {
-        const ms = r orelse continue;
+    for (results, ips, errors) |r, ip, err| {
+        const ms = r orelse {
+            if (dead) |d| d.append(arena, .{ .ip = ip, .stage = .tls, .sni_refused = isSniRefusal(err) }) catch {};
+            continue;
+        };
         try out.append(arena, .{ .ip = ip, .tls_ms = ms });
     }
     std.mem.sort(L2, out.items, {}, l2Less);
@@ -349,6 +382,7 @@ const HttpShared = struct {
     host: []const u8,
     inputs: []const L2,
     results: []Result,
+    max_body: u64,
     next: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(usize) = .init(0),
 };
@@ -363,7 +397,7 @@ fn httpWorker(shared: *HttpShared) void {
         if (i >= shared.inputs.len) return;
         _ = arena_state.reset(.retain_capacity);
 
-        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host) catch blk: {
+        shared.results[i] = httpProbe(shared.io, arena, shared.inputs[i], shared.host, shared.max_body) catch blk: {
             // Counted, not printed here: worker threads share no writer, and
             // the summary goes through `progress` so quiet mode stays quiet.
             _ = shared.failed.fetchAdd(1, .monotonic);
@@ -376,7 +410,7 @@ fn failedResult(ip: [4]u8) Result {
     return .{ .ip = ip, .throughput_mbps = 0 };
 }
 
-fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result {
+fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, max_body: u64) !Result {
     // tlsConnect guards the handshake with its own deadline; once the
     // request is out the reader's deadline is re-armed to the download
     // window, so slow handshakes on high-RTT links cannot starve the
@@ -387,7 +421,7 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     const t_req = Io.Timestamp.now(io, .awake);
 
     var req_buf: [512]u8 = undefined;
-    const req = try std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{host});
+    const req = getRequest(&req_buf, host, max_body);
     c.client.writer.writeAll(req) catch return error.WriteFailed;
     // Flushing the TLS writer only lands encrypted records in the stream
     // writer's buffer; the stream writer must be flushed too or the request
@@ -398,10 +432,12 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
 
     var headers: std.ArrayList(u8) = .empty;
     var first_byte_at: ?Io.Timestamp = null;
+    var status: u16 = 0;
     while (headers.items.len < 16 * 1024) {
         const line = c.client.reader.takeSentinel('\n') catch break;
         if (first_byte_at == null) first_byte_at = Io.Timestamp.now(io, .awake);
         if (std.mem.trim(u8, line, " \t\r\n").len == 0) break; // end of headers
+        if (status == 0) status = parseStatus(line);
         try headers.appendSlice(arena, std.mem.trim(u8, line, " \t\r\n"));
         try headers.append(arena, '\n');
     }
@@ -412,13 +448,16 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
         const n = c.client.reader.readSliceShort(&body_buf) catch break;
         if (n == 0) break;
         body_bytes += n;
+        // Lite mode: the cap arrives, the measurement is over — hanging up
+        // is the entire point of the mode.
+        if (max_body > 0 and body_bytes >= max_body) break;
     }
     const t_end = Io.Timestamp.now(io, .awake);
     c.stream.close(io);
 
     // The funnel passes the L2 handshake time in; a standalone call (in.tls_ms
     // == 0) falls back to the handshake this very connection just did.
-    var res = Result{ .ip = in.ip, .tls_ms = if (in.tls_ms > 0) in.tls_ms else hs.tls_ms };
+    var res = Result{ .ip = in.ip, .tls_ms = if (in.tls_ms > 0) in.tls_ms else hs.tls_ms, .http_status = status };
     if (first_byte_at) |fb| {
         res.ttfb_ms = elapsedMs(t_req, fb);
         // Throughput is measured over the download itself (first byte to
@@ -432,12 +471,28 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8) !Result
     return res;
 }
 
+/// The funnel's GET, with the lite-mode Range header when a cap is set.
+fn getRequest(buf: []u8, host: []const u8, max_body: u64) []const u8 {
+    if (max_body > 0) {
+        return std.fmt.bufPrint(buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nRange: bytes=0-{d}\r\nConnection: close\r\n\r\n", .{ host, max_body - 1 }) catch unreachable;
+    }
+    return std.fmt.bufPrint(buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{host}) catch unreachable;
+}
+
+/// "HTTP/1.1 200 OK" -> 200; anything unshapely is 0 (no status seen).
+fn parseStatus(line: []const u8) u16 {
+    const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return 0;
+    const rest = line[sp + 1 ..];
+    if (rest.len < 3) return 0;
+    return std.fmt.parseInt(u16, rest[0..3], 10) catch 0;
+}
+
 /// One full measurement of a single IP — handshake plus HTTP download, the
 /// same treatment the funnel gives a candidate. This is the baseline path:
 /// what the DNS default would have given you, measured identically. Returns
 /// null when the IP does not answer.
-pub fn measureOne(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) ?Result {
-    return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host) catch null;
+pub fn measureOne(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8, max_body: u64) ?Result {
+    return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host, max_body) catch null;
 }
 
 /// One HTTPS GET with a custom path and Accept header, returning the whole
@@ -588,21 +643,42 @@ fn copyColo(out: *[16]u8, v: []const u8) void {
     out[n] = 0;
 }
 
-/// Full funnel: candidates in, ranked results out (best first).
-pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u8, concurrency: usize, progress: *Io.Writer) ![]Result {
+/// Full funnel: candidates in, ranked results out (best first). `max_body`
+/// caps the L3 download (lite mode); `dead`, when given, collects every
+/// candidate that fell out, labeled with the layer that dropped it.
+pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u8, concurrency: usize, progress: *Io.Writer, max_body: u64, dead: ?*std.ArrayList(Dead)) ![]Result {
     try progress.print("L1 TCP: probing {d} candidates (800 ms timeout)...\n", .{ips.len});
     const l1 = try tcpFunnel(io, arena, ips, concurrency);
     if (l1.len == 0) return error.NoReachableCandidates;
     try progress.print("L1 TCP: {d} alive, keeping top {d}\n", .{ l1.len, l1.len });
+    if (dead) |d| {
+        // Candidates the TCP layer never answered for. In a preset scan the
+        // keep line hides merely-slow ones; in a domain test the pool is
+        // small enough that missing means dead.
+        for (ips) |ip| {
+            var alive = false;
+            for (l1) |s| {
+                if (std.mem.eql(u8, &s.ip, &ip)) {
+                    alive = true;
+                    break;
+                }
+            }
+            if (!alive) d.append(arena, .{ .ip = ip, .stage = .tcp }) catch {};
+        }
+    }
 
     try progress.print("L2 TLS: handshaking top {d} with SNI {s}...\n", .{ l1.len, host });
-    const l2 = try tlsFunnel(io, arena, l1, host, concurrency);
+    const l2 = try tlsFunnel(io, arena, l1, host, concurrency, dead);
     if (l2.len == 0) return error.NoTlsCandidates;
     try progress.print("L2 TLS: {d} handshaked, keeping top {d}\n", .{ l2.len, l2.len });
 
-    try progress.print("L3 HTTP: downloading 2 s over TLS from top {d}...\n", .{l2.len});
+    if (max_body > 0) {
+        try progress.print("L3 HTTP: downloading first {d} KiB over TLS from top {d} (lite)...\n", .{ max_body / 1024, l2.len });
+    } else {
+        try progress.print("L3 HTTP: downloading 2 s over TLS from top {d}...\n", .{l2.len});
+    }
     const results = try arena.alloc(Result, l2.len);
-    var shared = HttpShared{ .io = io, .host = host, .inputs = l2, .results = results };
+    var shared = HttpShared{ .io = io, .host = host, .inputs = l2, .results = results, .max_body = max_body };
     const n_threads = @max(1, @min(@min(concurrency, 16), l2.len));
     const threads = try arena.alloc(std.Thread, n_threads);
     var spawned: usize = 0;
@@ -620,7 +696,10 @@ pub fn run(io: Io, arena: std.mem.Allocator, ips: []const [4]u8, host: []const u
     // letting it sit at the top reads like a recommendation.
     var ranked: std.ArrayList(Result) = .empty;
     for (results) |r| {
-        if (r.ttfb_ms == 0 and r.throughput_mbps == 0) continue;
+        if (r.ttfb_ms == 0 and r.throughput_mbps == 0) {
+            if (dead) |d| d.append(arena, .{ .ip = r.ip, .stage = .http }) catch {};
+            continue;
+        }
         try ranked.append(arena, r);
     }
     if (ranked.items.len == 0) return error.NoHttpCandidates;
@@ -654,4 +733,20 @@ test "colo parsing" {
 test "headerValue is case-insensitive" {
     const h = "CF-RAY: abc-LAX\n";
     try std.testing.expectEqualStrings("abc-LAX", headerValue(h, "cf-ray:").?);
+}
+
+test "getRequest carries a Range header only when capped" {
+    var buf: [512]u8 = undefined;
+    const full = getRequest(&buf, "example.com", 0);
+    try std.testing.expect(std.mem.indexOf(u8, full, "Range:") == null);
+
+    const lite = getRequest(&buf, "example.com", lite_body_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, lite, "Range: bytes=0-65535\r\n") != null);
+}
+
+test "parseStatus reads the code, or reports none" {
+    try std.testing.expectEqual(@as(u16, 200), parseStatus("HTTP/1.1 200 OK"));
+    try std.testing.expectEqual(@as(u16, 403), parseStatus("HTTP/1.1 403 Forbidden"));
+    try std.testing.expectEqual(@as(u16, 0), parseStatus("HTTP/1.1"));
+    try std.testing.expectEqual(@as(u16, 0), parseStatus("garbage"));
 }
