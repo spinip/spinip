@@ -469,8 +469,6 @@ pub fn httpsGet(
         if (trimmed.len == 0) break; // end of headers
         if (status_line == null) status_line = trimmed;
     }
-    c.stream.close(io);
-
     if (status_line) |s| {
         if (std.mem.indexOf(u8, s, " 200") == null) return error.HttpStatus;
     } else return error.EmptyBody;
@@ -482,6 +480,9 @@ pub fn httpsGet(
         if (n == 0) break;
         try body.appendSlice(arena, buf[0..n]);
     }
+    // Close only after the last read: a closed fd handed back to the
+    // reader is a debug-build panic (EBADF) and garbage in release.
+    c.stream.close(io);
     if (body.items.len == 0) return error.EmptyBody;
     return body.items;
 }
