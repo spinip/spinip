@@ -105,7 +105,8 @@ func downloadBinary() (string, error) {
 	if !ok {
 		return "", fmt.Errorf("spinip has no release for %s %s", runtime.GOOS, runtime.GOARCH)
 	}
-	fileName := fmt.Sprintf("spinip-%s-%s", tag, target)
+	// The release assets are named after the version without the "v".
+	fileName := fmt.Sprintf("spinip-%s-%s", strings.TrimPrefix(tag, "v"), target)
 	if runtime.GOOS == "windows" {
 		fileName += ".exe"
 	}

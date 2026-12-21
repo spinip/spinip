@@ -101,10 +101,12 @@ fn download() -> Result<PathBuf, String> {
     let target = platform_target().ok_or_else(|| {
         format!("spinip has no release for {} {}", std::env::consts::OS, std::env::consts::ARCH)
     })?;
+    // The release assets are named after the version without the "v".
+    let version = tag.trim_start_matches('v');
     let file_name = if cfg!(windows) {
-        format!("spinip-{}-{}.exe", tag, target)
+        format!("spinip-{}-{}.exe", version, target)
     } else {
-        format!("spinip-{}-{}", tag, target)
+        format!("spinip-{}-{}", version, target)
     };
 
     if !assets.is_empty() && !assets.iter().any(|a| *a == file_name) {
