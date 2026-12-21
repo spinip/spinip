@@ -371,7 +371,7 @@ test "pinsIn reads back owner, host and note, skipping foreign lines" {
     const arena = arena_state.allocator();
 
     const entries = [_]Entry{
-        .{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com", .note = "tls 130ms 11.0MB/s SIN" },
+        .{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com", .note = "tls 130ms 11.0Mb/s SIN" },
         .{ .owner = "fastly", .ip = "151.101.1.1", .host = "www.fastly.com" },
     };
     _ = try writeIn(io, arena, tmp.dir, "hosts", &entries);
@@ -381,7 +381,7 @@ test "pinsIn reads back owner, host and note, skipping foreign lines" {
     try testing.expectEqualStrings("cloudflare", pins[0].owner);
     try testing.expectEqualStrings("104.16.1.1", pins[0].ip);
     try testing.expectEqualStrings("speed.cloudflare.com", pins[0].host);
-    try testing.expectEqualStrings("tls 130ms 11.0MB/s SIN", pins[0].note);
+    try testing.expectEqualStrings("tls 130ms 11.0Mb/s SIN", pins[0].note);
     try testing.expectEqualStrings("fastly", pins[1].owner);
     try testing.expectEqualStrings("", pins[1].note);
 }

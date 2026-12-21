@@ -23,7 +23,7 @@ pub const all = [_]Site{
     .{ .name = "jsdelivr", .host = "cdn.jsdelivr.net", .path = "/npm/vue@3/dist/vue.global.js", .body = true, .what = "multi-CDN package CDN — one file, both providers race" },
     .{ .name = "jsdelivr-gh", .host = "cdn.jsdelivr.net", .path = "/gh/mrdoob/three.js@r160/build/three.module.js", .body = true, .what = "same host, a bigger file (1.2 MB) for a longer window" },
     .{ .name = "cdnjs", .host = "cdnjs.cloudflare.com", .path = "/ajax/libs/vue/3.3.4/vue.global.min.js", .body = true, .what = "Cloudflare's own library CDN" },
-    .{ .name = "steam", .host = "steamcdn-a.akamaihd.net", .what = "Steam game content — root answers 45 bytes, bandwidth not measurable" },
+    .{ .name = "steam", .host = "steamcdn-a.akamaihd.net", .path = "/client/steam_client_win32", .body = true, .what = "Steam content CDN — the client bootstrapper is the one public file" },
     .{ .name = "epic", .host = "download.epicgames.com", .what = "Epic downloads — root answers 403, bandwidth not measurable" },
     .{ .name = "riot", .host = "riotgames.com", .what = "Riot — small pool, handshake ranking only" },
     .{ .name = "hf-xet", .host = "transfer.xethub.hf.co", .what = "Hugging Face transfers — root answers 403, bandwidth not measurable" },

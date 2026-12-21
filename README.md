@@ -79,7 +79,7 @@ Two flags tune what a run measures:
 
 - **`--lite`** caps every download at the first 64 KiB (`Range: bytes=0-65535`),
   for metered links. The full L3 fetch is the only traffic heavyweight — with a
-  couple of 20 MB/s edges in the top 15, one scan can burn 100–300 MB. Lite
+  couple of 20 Mb/s edges in the top 15, one scan can burn 100–300 MB. Lite
   bounds the whole scan to a few MB on the wire whatever the link speed, and
   TLS/TTFB are enough to catch the cross-ocean detours metered users actually
   suffer. The dns baseline is measured under the same cap so the comparison
@@ -128,7 +128,7 @@ SpinIP only ever edits between its own markers and never touches the rest of you
 
 ```
 # >>> spinip start >>>
-104.18.42.189   speed.cloudflare.com   # spinip:cloudflare tls 223ms 10.8MB/s SIN
+104.18.42.189   speed.cloudflare.com   # spinip:cloudflare tls 223ms 10.8Mb/s SIN
 # <<< spinip end <<<
 ```
 
@@ -167,7 +167,7 @@ Candidates flow through a measurement funnel, so slow or dead nodes never waste 
 |---|---|---|
 | L1 · TCP connect | reachability, RTT (800 ms socket timeout) | Top 60 |
 | L2 · TLS handshake | real SNI handshake latency against `IP:443` | Top 15 |
-| L3 · HTTP download | throughput (MB/s), TTFB, colo code over a 2 s fetch | ranked |
+| L3 · HTTP download | throughput (Mb/s), TTFB, colo code over a 2 s fetch | ranked |
 
 Probes run in a bounded thread pool (default concurrency 128 — friendly to home-router NAT tables), each worker on its own arena allocator. Providers that publish scattered single hosts instead of anycast ranges (Bunny, Gcore) probe at a lower fixed width: a 128-wide SYN burst to such ranges gets dropped wholesale by NATs and rate filters.
 

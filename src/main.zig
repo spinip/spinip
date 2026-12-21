@@ -394,6 +394,27 @@ pub fn main(init: std.process.Init) !void {
                 // keep their own entry.
                 const key = try std.fmt.allocPrint(arena, "domain:{s}{s}", .{ domain, if (lite) "@lite" else "" });
                 if (!no_cache) saveScan(init, arena, key, results, baseline, on.items);
+                // Nothing downloaded means the bandwidth axis is missing, not
+                // slow. Say why, instead of leaving every row at 0.0 Mb/s.
+                var no_body_note: []const u8 = "";
+                {
+                    var any_bytes = false;
+                    var status_seen: u16 = 0;
+                    for (results) |r| {
+                        if (r.throughput_mbps > 0) any_bytes = true;
+                        if (status_seen == 0) status_seen = r.http_status;
+                    }
+                    if (!any_bytes) {
+                        no_body_note = if (status_seen == 0)
+                            try std.fmt.allocPrint(arena, "bandwidth not measurable — {s} answered without a body; ranking is by handshake latency", .{path})
+                        else
+                            try std.fmt.allocPrint(arena, "bandwidth not measurable — {s} answers http {d} with no body; ranking is by handshake latency", .{ path, status_seen });
+                    }
+                }
+                const section_note = if (no_body_note.len > 0)
+                    if (prefer_note.len > 0) try std.fmt.allocPrint(arena, "{s} · {s}", .{ prefer_note, no_body_note }) else no_body_note
+                else
+                    prefer_note;
                 try emitter.emit(.{
                     .kind = .ranking,
                     .preset = domain,
@@ -409,7 +430,7 @@ pub fn main(init: std.process.Init) !void {
                     .on = on.items,
                     .aliases = res.aliases,
                     .failures = failures.items,
-                    .note = prefer_note,
+                    .note = section_note,
                 });
             }
             try emitter.emit(.{ .kind = .status, .phase = "test", .outcome = "measured" });
@@ -581,7 +602,7 @@ fn pathOf(arg: []const u8) []const u8 {
 
 /// The path a test downloads: the one the user typed, or the built-in
 /// library's when they typed none — many hosts answer their root with a
-/// redirect or an error page, and every candidate then measures 0.0 MB/s.
+/// redirect or an error page, and every candidate then measures 0.0 Mb/s.
 fn resolvePath(arg: []const u8, host: []const u8) []const u8 {
     const typed = pathOf(arg);
     if (!std.mem.eql(u8, typed, "/")) return typed;
@@ -983,9 +1004,9 @@ fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []con
 /// measured, tagged with its owner so later partial runs preserve it.
 fn pinEntry(arena: std.mem.Allocator, def: *const cidr.Preset, ip: []const u8, tls_ms: f64, throughput_mbps: f64, colo: []const u8) !atomic.Entry {
     const note = if (colo.len > 0)
-        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}MB/s {s}", .{ tls_ms, throughput_mbps, colo })
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}Mb/s {s}", .{ tls_ms, throughput_mbps, colo })
     else
-        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}MB/s", .{ tls_ms, throughput_mbps });
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}Mb/s", .{ tls_ms, throughput_mbps });
     return .{ .owner = def.name, .ip = ip, .host = def.host, .note = note };
 }
 
@@ -1089,7 +1110,7 @@ fn baselineFromResult(arena: std.mem.Allocator, r: ?prober.Result) ?Baseline {
 const Section = struct {
     kind: enum { ranking, hosts, status },
     preset: []const u8 = "",
-    /// What a test downloaded from this host. Shown so a 0.0 MB/s ranking
+    /// What a test downloaded from this host. Shown so a 0.0 Mb/s ranking
     /// is never a mystery: the reader sees which path was asked for.
     path: []const u8 = "",
     source: []const u8 = "",
@@ -1324,9 +1345,9 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                 try renderTree(out, s);
             } else {
                 if (s.is_domain) {
-                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<11} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "cdn", "colo" });
+                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<11} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "Mb/s", "cdn", "colo" });
                 } else {
-                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "MB/s", "colo" });
+                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "Mb/s", "colo" });
                 }
                 const shown = if (verbosity == .full) s.rows.len else @min(3, s.rows.len);
                 for (s.rows[0..shown]) |r| {
@@ -1398,15 +1419,15 @@ fn renderTree(out: *Io.Writer, s: Section) !void {
         const branch: []const u8 = if (i + 1 == leaves) "└─" else "├─";
         if (has_dns and i + 1 == leaves) {
             const b = s.baseline.?;
-            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {d:>6.1}MB/s {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, b.mbps, b.colo });
+            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {d:>6.1}Mb/s {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, b.mbps, b.colo });
         } else if (i == 0) {
             const r = s.rows[i];
-            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {d:>6.1}MB/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {d:>6.1}Mb/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         } else {
             const r = s.rows[i];
-            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {d:>6.1}MB/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
+            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {d:>6.1}Mb/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         }
@@ -1440,12 +1461,12 @@ fn printVerdict(arena: std.mem.Allocator, out: *Io.Writer, s: Section) !void {
     if (b.mbps > 0 and best.mbps > 0) {
         const ratio = best.mbps / b.mbps;
         if (ratio > 1.05) {
-            bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× more ({d:.1} vs {d:.1} MB/s)", .{ ratio, best.mbps, b.mbps });
+            bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× more ({d:.1} vs {d:.1} Mb/s)", .{ ratio, best.mbps, b.mbps });
         } else if (ratio < 0.95) {
             winning = false;
-            bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× less ({d:.1} vs {d:.1} MB/s)", .{ 1.0 / ratio, best.mbps, b.mbps });
+            bw_part = try std.fmt.allocPrint(arena, "bandwidth {d:.1}× less ({d:.1} vs {d:.1} Mb/s)", .{ 1.0 / ratio, best.mbps, b.mbps });
         } else {
-            bw_part = try std.fmt.allocPrint(arena, "bandwidth on par ({d:.1} vs {d:.1} MB/s)", .{ best.mbps, b.mbps });
+            bw_part = try std.fmt.allocPrint(arena, "bandwidth on par ({d:.1} vs {d:.1} Mb/s)", .{ best.mbps, b.mbps });
         }
     }
     if (tls_part != null or bw_part != null) {
@@ -1658,7 +1679,7 @@ test "bare arguments classify into presets and domains" {
 
 test "a URL keeps its path, and a known host gets one from the library" {
     // The path is what makes bandwidth measurable: a redirecting or
-    // erroring root leaves every candidate at 0.0 MB/s.
+    // erroring root leaves every candidate at 0.0 Mb/s.
     try std.testing.expectEqualStrings("/", pathOf("github.com"));
     try std.testing.expectEqualStrings("/org/repo", pathOf("github.com/org/repo"));
     try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", pathOf("https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js"));
