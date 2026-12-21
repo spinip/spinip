@@ -1,0 +1,26 @@
+[package]
+name = "spinip"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Rust client for spinip — rank CDN edge IPs by real throughput and pin the fastest one into /etc/hosts"
+license = "MIT"
+repository = "https://github.com/spinip/spinip"
+homepage = "https://spinip.github.io/"
+documentation = "https://docs.rs/spinip"
+readme = "README.md"
+keywords = ["cdn", "dns", "performance", "network", "edge"]
+categories = ["network-programming", "command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "3"
+
+[[bin]]
+name = "spinip"
+path = "src/bin/spinip.rs"
+
+[dev-dependencies]
+serde_json = "1"

@@ -78,6 +78,11 @@ jobs:
             cp zig-out/bin/spinip.exe "${STAGE}/"
             zip -r "${STAGE}.zip" "${STAGE}"
             sha256sum "${STAGE}.zip" > "${STAGE}.zip.sha256"
+            # The bare executable as its own asset: installers that fetch a
+            # single binary (cargo install, go install) must not have to
+            # unpack an archive to get one file.
+            cp zig-out/bin/spinip.exe "spinip-${VERSION}-${TARGET}.exe"
+            sha256sum "spinip-${VERSION}-${TARGET}.exe" > "spinip-${VERSION}-${TARGET}.exe.sha256"
           else
             cp zig-out/bin/spinip "${STAGE}/"
             # Normalize mtimes to the commit timestamp so archive bytes are
@@ -86,6 +91,8 @@ jobs:
             find "${STAGE}" -exec touch -m -d "@${EPOCH}" {} +
             tar -cJf "${STAGE}.tar.xz" "${STAGE}"
             sha256sum "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
+            cp zig-out/bin/spinip "spinip-${VERSION}-${TARGET}"
+            sha256sum "spinip-${VERSION}-${TARGET}" > "spinip-${VERSION}-${TARGET}.sha256"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -96,6 +103,12 @@ jobs:
             spinip-*.tar.xz.sha256
             spinip-*.zip
             spinip-*.zip.sha256
+            spinip-*-linux-gnu
+            spinip-*-linux-gnu.sha256
+            spinip-*-macos
+            spinip-*-macos.sha256
+            spinip-*-windows.exe
+            spinip-*-windows.exe.sha256
 
       # Release body = English changelog, a rule, then the Chinese one;
       # frontmatter is stripped because GitHub renders it as plain text.
@@ -120,3 +133,9 @@ jobs:
             spinip-*.tar.xz.sha256
             spinip-*.zip
             spinip-*.zip.sha256
+            spinip-*-linux-gnu
+            spinip-*-linux-gnu.sha256
+            spinip-*-macos
+            spinip-*-macos.sha256
+            spinip-*-windows.exe
+            spinip-*-windows.exe.sha256

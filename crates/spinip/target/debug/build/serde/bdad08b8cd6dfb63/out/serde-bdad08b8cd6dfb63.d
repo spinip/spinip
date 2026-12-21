@@ -1,0 +1,14 @@
+/Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/bdad08b8cd6dfb63/out/serde-bdad08b8cd6dfb63.d: /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/98a03495455f8bbe/out/private.rs
+
+/Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/bdad08b8cd6dfb63/out/libserde-bdad08b8cd6dfb63.rlib: /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/98a03495455f8bbe/out/private.rs
+
+/Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/bdad08b8cd6dfb63/out/libserde-bdad08b8cd6dfb63.rmeta: /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/98a03495455f8bbe/out/private.rs
+
+/Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs:
+/Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs:
+/Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs:
+/Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs:
+/Users/l/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs:
+/Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/98a03495455f8bbe/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/build/serde/98a03495455f8bbe/out

@@ -1619,6 +1619,7 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
                     rows[j] = .{ .rank = r.rank, .ip = r.ip, .tls_ms = r.tls_ms, .ttfb_ms = r.ttfb_ms, .mbps = r.mbps, .colo = r.colo, .http = r.http, .cdn = if (s.is_domain and r.cdn.len > 0) r.cdn else null };
                 }
                 try std.json.Stringify.value(.{
+                    .kind = "ranking",
                     .preset = s.preset,
                     .source = s.source,
                     .status = if (s.status.len > 0) s.status else @as(?[]const u8, null),
@@ -1653,6 +1654,7 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
                 const pins = try arena.alloc(PinJson, s.pins.len);
                 for (s.pins, 0..) |p, j| pins[j] = .{ .owner = p.owner, .ip = p.ip, .host = p.host };
                 try std.json.Stringify.value(.{
+                    .kind = "hosts",
                     .phase = s.phase,
                     .outcome = s.outcome,
                     .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
@@ -1661,6 +1663,7 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
             },
             .status => {
                 try std.json.Stringify.value(.{
+                    .kind = "status",
                     .phase = s.phase,
                     .outcome = s.outcome,
                     .note = if (s.note.len > 0) s.note else @as(?[]const u8, null),
