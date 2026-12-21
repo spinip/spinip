@@ -1,0 +1,66 @@
+name: fieldtest
+
+# A real measurement from a real runner: what spinip says about the network
+# from GitHub's infrastructure, not from a laptop. Manual only — it writes
+# nothing, it just measures and prints.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "domain tests to run (space separated URLs)"
+        required: false
+        default: "cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js speed.cloudflare.com/__down?bytes=25000000"
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"x86_64-linux\".shasum")"
+          curl -fsSL "${url}" -o /tmp/zig.tar.xz
+          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
+          zig version
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Where this runner sits
+        run: |
+          echo "runner: $(uname -srm)"
+          curl -s --max-time 10 https://speed.cloudflare.com/meta || true
+          echo
+
+      - name: Site library
+        run: ./zig-out/bin/spinip site
+
+      - name: Preset scans (forced, fresh)
+        run: |
+          mkdir -p out
+          ./zig-out/bin/spinip check --force --yml > out/presets.yml 2> out/presets.err || true
+          echo "--- ranking rows"
+          grep -E '^(preset|baseline|  - \{ rank: [123])' out/presets.yml | head -60
+
+      - name: Domain tests
+        run: |
+          for t in ${{ inputs.targets }}; do
+            echo "=== $t"
+            ./zig-out/bin/spinip test "$t" --yml || true
+          done
+
+      - name: TTY view of what was just measured
+        run: ./zig-out/bin/spinip --tty 2>&1 | head -60 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fieldtest-${{ github.run_id }}
+          path: out/
