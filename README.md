@@ -159,6 +159,33 @@ outcome: measured
 section objects (`spinip --json | jq '.[0].rows[0]'`) — both stream
 section by section as each target lands.
 
+## Use it from Rust or Go
+
+spinip is a CLI; both clients are thin typed views over its JSON output. The
+measurement stays in the binary — one implementation, one set of numbers.
+
+| ecosystem | install | what you get |
+|---|---|---|
+| Rust | `cargo install spinip` · `cargo add spinip` | the CLI, plus a `spinip::Client` library — [crates.io/crates/spinip](https://crates.io/crates/spinip) |
+| Go | `go install github.com/spinip/spinip/golang/cmd/spinip@latest` · `go get github.com/spinip/spinip/golang` | the CLI, plus a `spinip.Client` package — [golang/README.md](golang/README.md) |
+
+```rust
+let client = spinip::Client::new()?;
+for section in client.check(&["github"])? {
+    if let Some(best) = section.best() {
+        println!("{} → {} {:.1} Mb/s", section.preset, best.ip, best.mbps);
+    }
+}
+```
+
+```go
+client, err := spinip.New()
+sections, err := client.Check("github")
+```
+
+Both need the CLI **0.2.0 or newer** — that is where the JSON output gained
+its `kind` tag.
+
 ## How it works
 
 Candidates flow through a measurement funnel, so slow or dead nodes never waste time in the expensive stages:
