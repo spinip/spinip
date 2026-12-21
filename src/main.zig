@@ -26,7 +26,8 @@ const usage =
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
-    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd
+    \\  spinip <preset>...           same as --preset: cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd | github | gh
+    \\  spinip <group>...            a subset of presets: cdn (the eight CDNs) | code (github) | cloud (none yet)
     \\  spinip [options] <domain>... shorthand for `spinip test <domain>...`
     \\
     \\Options:
@@ -102,7 +103,12 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var parsed = try parseArgs(args, err_out);
-    if (!parsed.ok) std.process.exit(2);
+    if (!parsed.ok) {
+        // std.process.exit skips defers, and the reason lives in the stderr
+        // buffer — without this flush every parse error exits silently.
+        err_out.flush() catch {};
+        std.process.exit(2);
+    }
     if (parsed.help) {
         try out.writeAll(usage);
         return;
@@ -575,13 +581,14 @@ fn targetsFor(arena: std.mem.Allocator, names: []const []const u8) []const *cons
     return out.items;
 }
 
-const Positional = enum { preset, site, domain, invalid };
+const Positional = enum { preset, group, site, domain, invalid };
 
 /// Bare arguments are either known preset names or domains (anything with a
 /// dot after scheme/path stripping). Preset names never contain a dot, so
 /// the split is unambiguous.
 fn classifyPositional(arg: []const u8) Positional {
     if (cidr.findPreset(arg) != null) return .preset;
+    if (cidr.isGroup(arg)) return .group;
     if (sites.find(arg) != null) return .site;
     if (std.mem.indexOfScalar(u8, stripToDomain(arg), '.') != null) return .domain;
     return .invalid;
@@ -622,7 +629,7 @@ fn stripToDomain(arg: []const u8) []const u8 {
     return s;
 }
 
-fn addPreset(buf: *[8][]const u8, n: *usize, name: []const u8) void {
+fn addPreset(buf: *[16][]const u8, n: *usize, name: []const u8) void {
     for (buf[0..n.*]) |p| {
         if (std.mem.eql(u8, p, name)) return;
     }
@@ -648,7 +655,7 @@ const Parsed = struct {
     /// Canonical preset name (aliases resolved at parse time).
     prefer: ?[]const u8 = null,
     verbosity: Verbosity = .quiet,
-    presets: [8][]const u8 = undefined,
+    presets: [16][]const u8 = undefined,
     n_presets: usize = 0,
     config: ?[]const u8 = null,
     concurrency: u16 = 128,
@@ -709,9 +716,14 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
             p.prefer = def.name;
         } else if (is(arg, "--preset")) {
             const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --preset\n", .{});
-            const def = cidr.findPreset(v) orelse
-                return missing(errors, &p, "unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd)\n", .{v});
-            addPreset(&p.presets, &p.n_presets, def.name);
+            if (cidr.isGroup(v)) {
+                if (!cidr.expandGroup(v, &p.presets, &p.n_presets))
+                    return missing(errors, &p, "group '{s}' has no presets yet\n", .{v});
+            } else {
+                const def = cidr.findPreset(v) orelse
+                    return missing(errors, &p, "unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd | github | gh, or a group: cdn | code | cloud)\n", .{v});
+                addPreset(&p.presets, &p.n_presets, def.name);
+            }
         } else if (is(arg, "--config")) {
             p.config = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --config\n", .{});
         } else if (is(arg, "--concurrency")) {
@@ -765,6 +777,10 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
             switch (classifyPositional(arg)) {
                 // Preset names read as plain arguments: `spinip check cloudflare`.
                 .preset => addPreset(&p.presets, &p.n_presets, cidr.findPreset(arg).?.name),
+                .group => {
+                    if (!cidr.expandGroup(arg, &p.presets, &p.n_presets))
+                        return missing(errors, &p, "group '{s}' has no presets yet\n", .{arg});
+                },
                 .site => {
                     const site = sites.find(arg).?;
                     p.domains[p.n_domains] = site.host;
@@ -1699,6 +1715,23 @@ test "the site library resolves by name and by host" {
     // Only entries that actually return bytes answer a host lookup.
     try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", sites.findByHost("cdn.jsdelivr.net").?.path);
     try std.testing.expect(sites.findByHost("download.epicgames.com") == null);
+}
+
+test "a group name expands to its presets" {
+    try std.testing.expect(cidr.isGroup("cdn"));
+    try std.testing.expect(cidr.isGroup("code"));
+    try std.testing.expect(!cidr.isGroup("cloudflare"));
+
+    const cdn = try parseOk(&.{ "spinip", "check", "cdn" });
+    try std.testing.expectEqual(@as(usize, 8), cdn.n_presets);
+    try std.testing.expectEqualStrings("cloudflare", cdn.presets[0]);
+
+    const code = try parseOk(&.{ "spinip", "check", "code" });
+    try std.testing.expectEqual(@as(usize, 1), code.n_presets);
+    try std.testing.expectEqualStrings("github", code.presets[0]);
+
+    // `cloud` exists but has no member that clears the admission bar yet.
+    try parseReject(testing.allocator, &.{ "spinip", "check", "cloud" }, "has no presets yet");
 }
 
 test "test takes a URL, a site name, and site lists the library" {

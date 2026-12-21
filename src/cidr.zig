@@ -131,6 +131,9 @@ pub fn formatIp4(ip: [4]u8, buf: []u8) []const u8 {
 
 pub const Preset = struct {
     name: []const u8,
+    /// Which subset this preset belongs to: cdn | code | cloud. A group name
+    /// works wherever a preset name does — `spinip check cdn` runs them all.
+    group: []const u8 = "cdn",
     /// SNI/Host used when probing this provider's ranges.
     host: []const u8,
     cidrs: []const []const u8,
@@ -673,6 +676,7 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "github",
+        .group = "code",
         .host = "github.com",
         // The `web` section of https://api.github.com/meta — GitHub's own
         // unauthenticated, machine-readable edge list. github.com resolves
@@ -704,6 +708,32 @@ pub const presets = [_]Preset{
         },
     },
 };
+
+/// The subsets a preset can belong to. `cloud` has no members yet — no
+/// cloud provider passes the admission bar (Google's goog.json covers all
+/// of Google with no CDN subset, and its edges do not answer from here).
+pub const groups = [_][]const u8{ "cdn", "code", "cloud" };
+
+pub fn isGroup(name: []const u8) bool {
+    for (groups) |g| {
+        if (std.mem.eql(u8, g, name)) return true;
+    }
+    return false;
+}
+
+/// Appends every preset in `group` to `buf`; false when the group is empty.
+pub fn expandGroup(group: []const u8, buf: *[16][]const u8, n: *usize) bool {
+    var found = false;
+    for (&presets) |*p| {
+        if (!std.mem.eql(u8, p.group, group)) continue;
+        if (n.* < buf.len) {
+            buf[n.*] = p.name;
+            n.* += 1;
+        }
+        found = true;
+    }
+    return found;
+}
 
 /// Input aliases: accepted everywhere a preset name is (flag or positional),
 /// but sections, pins and the cache always carry the canonical name.
