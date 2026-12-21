@@ -72,25 +72,28 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           TARGET="${{ matrix.target }}"
           STAGE="spinip-${VERSION}-${TARGET}"
-          mkdir -p "${STAGE}"
-          cp README.md LICENSE "${STAGE}/"
+          # The archive is built under dist/ so the workspace root can carry
+          # the bare executable under its own name — the staging directory
+          # and the bare file would otherwise want the same name.
+          mkdir -p "dist/${STAGE}"
+          cp README.md LICENSE "dist/${STAGE}/"
           if [[ "${TARGET}" == *windows* ]]; then
-            cp zig-out/bin/spinip.exe "${STAGE}/"
-            zip -r "${STAGE}.zip" "${STAGE}"
-            sha256sum "${STAGE}.zip" > "${STAGE}.zip.sha256"
+            cp zig-out/bin/spinip.exe "dist/${STAGE}/"
+            (cd dist && zip -qr "${STAGE}.zip" "${STAGE}")
+            sha256sum "dist/${STAGE}.zip" | sed 's|dist/||' > "dist/${STAGE}.zip.sha256"
             # The bare executable as its own asset: installers that fetch a
             # single binary (cargo install, go install) must not have to
             # unpack an archive to get one file.
             cp zig-out/bin/spinip.exe "spinip-${VERSION}-${TARGET}.exe"
             sha256sum "spinip-${VERSION}-${TARGET}.exe" > "spinip-${VERSION}-${TARGET}.exe.sha256"
           else
-            cp zig-out/bin/spinip "${STAGE}/"
+            cp zig-out/bin/spinip "dist/${STAGE}/"
             # Normalize mtimes to the commit timestamp so archive bytes are
             # reproducible; -J is xz, which halves the binary size vs gzip.
             EPOCH="$(git log -1 --format=%ct)"
-            find "${STAGE}" -exec touch -m -d "@${EPOCH}" {} +
-            tar -cJf "${STAGE}.tar.xz" "${STAGE}"
-            sha256sum "${STAGE}.tar.xz" > "${STAGE}.tar.xz.sha256"
+            find "dist/${STAGE}" -exec touch -m -d "@${EPOCH}" {} +
+            (cd dist && tar -cJf "${STAGE}.tar.xz" "${STAGE}")
+            sha256sum "dist/${STAGE}.tar.xz" | sed 's|dist/||' > "dist/${STAGE}.tar.xz.sha256"
             cp zig-out/bin/spinip "spinip-${VERSION}-${TARGET}"
             sha256sum "spinip-${VERSION}-${TARGET}" > "spinip-${VERSION}-${TARGET}.sha256"
           fi
@@ -99,10 +102,10 @@ jobs:
         with:
           name: spinip-${{ matrix.target }}
           path: |
-            spinip-*.tar.xz
-            spinip-*.tar.xz.sha256
-            spinip-*.zip
-            spinip-*.zip.sha256
+            dist/spinip-*.tar.xz
+            dist/spinip-*.tar.xz.sha256
+            dist/spinip-*.zip
+            dist/spinip-*.zip.sha256
             spinip-*-linux-gnu
             spinip-*-linux-gnu.sha256
             spinip-*-macos
@@ -129,10 +132,10 @@ jobs:
         with:
           body_path: release-body.md
           files: |
-            spinip-*.tar.xz
-            spinip-*.tar.xz.sha256
-            spinip-*.zip
-            spinip-*.zip.sha256
+            dist/spinip-*.tar.xz
+            dist/spinip-*.tar.xz.sha256
+            dist/spinip-*.zip
+            dist/spinip-*.zip.sha256
             spinip-*-linux-gnu
             spinip-*-linux-gnu.sha256
             spinip-*-macos
