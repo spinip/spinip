@@ -29,7 +29,7 @@ jobs:
           echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
           tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
-          zig version
+          "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}/zig" version
 
       - name: Build
         run: zig build -Doptimize=ReleaseFast
