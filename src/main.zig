@@ -973,20 +973,64 @@ fn revalidatePreset(
         }
     }
 
+    // Degraded: walk the previously ranked IPs and *measure* the ones that
+    // answer. A handshake only proves the edge is alive — promoting an alive
+    // but slow edge would pin it in place of a faster alt, which is the one
+    // mistake this path cannot afford.
+    const max_probe = 3;
+    var probed: [max_probe]?prober.Result = undefined;
+    for (&probed) |*slot| slot.* = null;
+    var probed_ranks: [max_probe]usize = undefined;
+    var probed_n: usize = 0;
     for (entry.results[1..], 1..) |r, rank| {
+        if (probed_n == max_probe) break;
         const ip = parseIp4(r.ip) orelse continue;
         const ms = prober.verifyProbe(init.io, arena, ip, def.host) orelse continue;
         if (ms > limit) continue;
-        // Promote the recovered IP to the front; the rest keep their order,
-        // so the next degraded walk retries known-good IPs first.
-        const results = try arena.alloc(cache.ProbeResult, entry.results.len);
-        results[0] = .{ .ip = r.ip, .tls_ms = ms, .ttfb_ms = r.ttfb_ms, .throughput_mbps = r.throughput_mbps, .colo = r.colo };
-        var w: usize = 1;
-        for (entry.results, 0..) |old, idx| {
-            if (idx == rank) continue;
-            results[w] = old;
-            w += 1;
+        const m = prober.measureOne(init.io, arena, ip, def.host, "/", max_body) orelse continue;
+        probed[probed_n] = m;
+        probed_ranks[probed_n] = rank;
+        probed_n += 1;
+    }
+    // Nothing measurable: the caller falls back to a full sweep.
+    if (probed_n == 0) return null;
+
+    // Among the candidates we just measured, the fastest one wins.
+    var best_i: usize = 0;
+    for (1..probed_n) |i| {
+        if (probed[i].?.throughput_mbps > probed[best_i].?.throughput_mbps) best_i = i;
+    }
+
+    const results = try arena.alloc(cache.ProbeResult, entry.results.len);
+    var w: usize = 0;
+    {
+        const m = probed[best_i].?;
+        var ip_buf: [16]u8 = undefined;
+        results[w] = .{ .ip = cidr.formatIp4(m.ip, &ip_buf), .tls_ms = m.tls_ms, .ttfb_ms = m.ttfb_ms, .throughput_mbps = m.throughput_mbps, .colo = arena.dupe(u8, m.coloSlice()) catch "", .http_status = m.http_status };
+        w += 1;
+    }
+    for (0..probed_n) |i| {
+        if (i == best_i) continue;
+        const m = probed[i].?;
+        var ip_buf: [16]u8 = undefined;
+        results[w] = .{ .ip = cidr.formatIp4(m.ip, &ip_buf), .tls_ms = m.tls_ms, .ttfb_ms = m.ttfb_ms, .throughput_mbps = m.throughput_mbps, .colo = arena.dupe(u8, m.coloSlice()) catch "", .http_status = m.http_status };
+        w += 1;
+    }
+    // The rest of the old ranking keeps its order, so the next degraded walk
+    // retries known-good IPs first.
+    for (entry.results, 0..) |old, idx| {
+        if (w == results.len) break;
+        var already_measured = false;
+        for (0..probed_n) |i| {
+            if (probed_ranks[i] == idx) {
+                already_measured = true;
+                break;
+            }
         }
+        if (already_measured) continue;
+        results[w] = old;
+        w += 1;
+    }
         const now = cache.nowSeconds(init.io);
         const refreshed = cache.Entry{ .key = entry.key, .scanned_at = now, .results = results, .baseline = entry.baseline };
         cache.save(init.io, arena, home_dir, refreshed) catch |err| {
@@ -1000,11 +1044,9 @@ fn revalidatePreset(
             .scanned_at = now,
             .rows = try rowsFromCache(arena, refreshed.results),
             .baseline = baselineFromCache(arena, refreshed.baseline),
-            .note = try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms) · ranking updated", .{ best.ip, r.ip, ms }),
+            .note = try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms, {d:.1} Mb/s re-measured) · ranking updated", .{ best.ip, results[0].ip, results[0].tls_ms, results[0].throughput_mbps }),
         });
         return refreshed.results[0];
-    }
-    return null;
 }
 
 fn parseIp4(text: []const u8) ?[4]u8 {
