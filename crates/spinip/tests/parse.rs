@@ -91,3 +91,19 @@ fn pins_say_what_is_written_into_the_hosts_file() {
     assert_eq!(sections[2].pins[0].host, "github.com");
     assert_eq!(sections[2].pins[0].ip, "20.247.166.65");
 }
+
+#[test]
+fn an_untagged_section_is_recognised_by_its_shape() {
+    // CLI 0.1.x did not tag sections; the shape still says which kind it
+    // is, so the client keeps working against an older binary.
+    let mut sections: Vec<Section> = serde_json::from_str(
+        r#"[{"preset":"github","rows":[{"rank":1,"ip":"1.2.3.4","mbps":10.0}]},
+            {"phase":"hosts","outcome":"untouched"},
+            {"phase":"hosts","pins":[{"owner":"github","ip":"1.2.3.4","host":"github.com"}]}]"#,
+    )
+    .expect("fixture parses");
+    spinip::infer_kinds(&mut sections);
+    assert_eq!(sections[0].kind, "ranking");
+    assert_eq!(sections[1].kind, "status");
+    assert_eq!(sections[2].kind, "hosts");
+}

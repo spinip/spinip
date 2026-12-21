@@ -92,6 +92,22 @@ type Pin struct {
 	Host  string `json:"host"`
 }
 
+// inferKind fills in the section kind for CLI releases that predate the
+// "kind" tag: the shape still says which kind it is.
+func (s *Section) inferKind() {
+	if s.Kind != "" {
+		return
+	}
+	switch {
+	case len(s.Rows) > 0 || s.Preset != "":
+		s.Kind = "ranking"
+	case len(s.Pins) > 0:
+		s.Kind = "hosts"
+	default:
+		s.Kind = "status"
+	}
+}
+
 // Best returns the fastest address in a ranking, or nil.
 func (s Section) Best() *Row {
 	if len(s.Rows) == 0 {
@@ -150,6 +166,9 @@ func (c *Client) Sections(args ...string) ([]Section, error) {
 			head = head[:200]
 		}
 		return nil, fmt.Errorf("cannot parse spinip output: %w (got: %s)", err, head)
+	}
+	for i := range sections {
+		sections[i].inferKind()
 	}
 	return sections, nil
 }

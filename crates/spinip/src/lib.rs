@@ -168,6 +168,21 @@ pub struct Section {
 }
 
 impl Section {
+    /// Older CLI releases (0.1.x) did not tag sections; the shape still
+    /// says which kind it is.
+    fn infer_kind(&mut self) {
+        if !self.kind.is_empty() {
+            return;
+        }
+        self.kind = if !self.rows.is_empty() || !self.preset.is_empty() {
+            "ranking".to_string()
+        } else if !self.pins.is_empty() {
+            "hosts".to_string()
+        } else {
+            "status".to_string()
+        };
+    }
+
     /// The fastest address in this ranking, if there is one.
     pub fn best(&self) -> Option<&Row> {
         self.rows.first()
@@ -228,10 +243,12 @@ impl Client {
             });
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str(&text).map_err(|e| {
+        let mut sections: Vec<Section> = serde_json::from_str(&text).map_err(|e| {
             let head: String = text.chars().take(200).collect();
             Error::Parse(format!("{e} (got: {head})"))
-        })
+        })?;
+        infer_kinds(&mut sections);
+        Ok(sections)
     }
 
     /// The default verb: replay the cache, probe nothing.
@@ -263,6 +280,13 @@ impl Client {
     /// What is currently pinned.
     pub fn host(&self) -> Result<Vec<Section>> {
         self.sections(&["host"])
+    }
+}
+
+/// Fill in the section kind for CLI releases that predate the `kind` tag.
+pub fn infer_kinds(sections: &mut [Section]) {
+    for section in sections {
+        section.infer_kind();
     }
 }
 
