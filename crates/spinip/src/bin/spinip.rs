@@ -39,34 +39,37 @@ fn resolve_local() -> Option<PathBuf> {
         }
     }
     let self_exe = std::env::current_exe().ok();
-    if let Some(p) = find_on_path("spinip") {
-        // The launcher itself may be the only `spinip` in sight; using it
-        // would loop forever.
+    // Keep looking: the launcher itself may sit earlier on PATH than the
+    // real executable, and using it would loop forever.
+    for candidate in find_on_path("spinip") {
         if let Some(a) = &self_exe {
-            if same_file(a, &p) {
-                return None;
+            if same_file(a, &candidate) {
+                continue;
             }
         }
-        return Some(p);
+        return Some(candidate);
     }
     None
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+fn find_on_path(name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Some(path) = std::env::var_os("PATH") else {
+        return found;
+    };
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return Some(candidate);
+            found.push(candidate);
         }
         if cfg!(windows) {
             let exe = dir.join(format!("{name}.exe"));
             if exe.is_file() {
-                return Some(exe);
+                found.push(exe);
             }
         }
     }
-    None
+    found
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

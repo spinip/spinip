@@ -52,12 +52,32 @@ func resolveLocal() string {
 	if err != nil {
 		self = ""
 	}
-	if p, err := exec.LookPath("spinip"); err == nil {
+	// Keep looking: the launcher itself may sit earlier on PATH than the
+	// real executable, and using it would loop forever.
+	for _, p := range lookPathAll("spinip") {
 		if self == "" || !sameFile(p, self) {
 			return p
 		}
 	}
 	return ""
+}
+
+// lookPathAll returns every match for name on PATH, in order.
+func lookPathAll(name string) []string {
+	var found []string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		candidate := filepath.Join(dir, name)
+		if isFile(candidate) {
+			found = append(found, candidate)
+		}
+		if runtime.GOOS == "windows" {
+			exe := filepath.Join(dir, name+".exe")
+			if isFile(exe) {
+				found = append(found, exe)
+			}
+		}
+	}
+	return found
 }
 
 func downloadBinary() (string, error) {
