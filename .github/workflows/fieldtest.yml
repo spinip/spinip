@@ -10,13 +10,17 @@ on:
         description: "domain tests to run (space separated URLs)"
         required: false
         default: "cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js speed.cloudflare.com/__down?bytes=25000000"
+      runner:
+        description: "runner label — ubuntu-latest, or a self-hosted label (e.g. a machine in China)"
+        required: false
+        default: "ubuntu-latest"
 
 env:
   ZIG_VERSION: "0.17.1"
 
 jobs:
   measure:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
