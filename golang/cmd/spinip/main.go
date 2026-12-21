@@ -243,8 +243,8 @@ func sameFile(a, b string) bool {
 	return a == b
 }
 
-// run replaces this process with the real binary on unix, so signals and
-// exit codes pass straight through.
+// run hands over to the real binary and leaves with its exit code. It must
+// not return: the caller would otherwise fall through to the download path.
 func run(bin string, args []string) {
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = os.Stdin
@@ -258,6 +258,7 @@ func run(bin string, args []string) {
 		fmt.Fprintf(os.Stderr, "spinip: cannot run %s: %v\n", bin, err)
 		os.Exit(127)
 	}
+	os.Exit(0)
 }
 
 func asExitError(err error, target **exec.ExitError) bool {
