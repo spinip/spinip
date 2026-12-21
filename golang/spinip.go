@@ -70,6 +70,8 @@ type Baseline struct {
 	Mbits  float64 `json:"mbps"`
 	Colo   string  `json:"colo"`
 	HTTP   int     `json:"http"`
+	// CDN is which provider's published range the resolver's answer falls in.
+	CDN string `json:"cdn"`
 }
 
 // Failure is a candidate that died, labelled with the layer that dropped it.

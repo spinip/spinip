@@ -788,6 +788,19 @@ pub fn classifyIps(allocator: std.mem.Allocator, ips: []const [4]u8) ![]CdnMatch
 
 /// The preset table one IP sits in, or null — per-row, so a domain ranking
 /// can show which pool each measured edge came from.
+/// Parse a dotted-quad IPv4 address.
+pub fn parseIp4(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var i: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '.');
+    while (it.next()) |part| {
+        if (i == 4) return null;
+        out[i] = std.fmt.parseInt(u8, part, 10) catch return null;
+        i += 1;
+    }
+    return if (i == 4) out else null;
+}
+
 pub fn classifyIp(allocator: std.mem.Allocator, ip: [4]u8) ?[]const u8 {
     for (&presets) |*p| {
         const ranges = parseAll(allocator, p.cidrs) catch continue;

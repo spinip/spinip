@@ -496,6 +496,12 @@ pub fn measureOne(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8,
     return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host, path, max_body) catch null;
 }
 
+/// Like `measureOne`, but keeps the reason: a caller that has to explain a
+/// missing measurement needs to know which layer dropped it.
+pub fn measureOneErr(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8, path: []const u8, max_body: u64) !Result {
+    return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host, path, max_body);
+}
+
 /// One HTTPS GET with a custom path and Accept header, returning the whole
 /// response body. Not part of the funnel: this is how the DoH resolver talks
 /// to public resolvers, so no metrics are taken — just bytes.

@@ -171,7 +171,7 @@ pub fn main(init: std.process.Init) !void {
                             .status = "cached",
                             .scanned_at = e.scanned_at,
                             .rows = try rowsFromCache(arena, e.results),
-                            .baseline = baselineFromCache(e.baseline),
+                            .baseline = baselineFromCache(arena, e.baseline),
                         });
                         replayed = true;
                     }
@@ -417,10 +417,11 @@ pub fn main(init: std.process.Init) !void {
                             try std.fmt.allocPrint(arena, "bandwidth not measurable — {s} answers http {d} with no body; ranking is by handshake latency", .{ path, status_seen });
                     }
                 }
-                const section_note = if (no_body_note.len > 0)
-                    if (prefer_note.len > 0) try std.fmt.allocPrint(arena, "{s} · {s}", .{ prefer_note, no_body_note }) else no_body_note
+                const baseline_note: []const u8 = if (baseline == null)
+                    "no dns baseline · the resolver's answer did not survive the scan · nothing to compare against"
                 else
-                    prefer_note;
+                    "";
+                const section_note = try joinNotes(arena, &[_][]const u8{ prefer_note, no_body_note, baseline_note });
                 try emitter.emit(.{
                     .kind = .ranking,
                     .preset = domain,
@@ -494,7 +495,7 @@ pub fn main(init: std.process.Init) !void {
                 if (scanPreset(init, arena, def, concurrency, probe_out, max_body)) |scan| {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}{s}", .{ def.name, key_suffix });
                     const baseline = measureBaseline(init, arena, def.host, probe_out, max_body);
-                    if (!no_cache) saveScan(init, arena, key, scan.results, baseline, &.{});
+                    if (!no_cache) saveScan(init, arena, key, scan.results, baseline.result, &.{});
                     try sections.append(arena, .{
                         .kind = .ranking,
                         .preset = def.name,
@@ -502,7 +503,11 @@ pub fn main(init: std.process.Init) !void {
                         .scanned_at = now,
                         .probed = scan.probed,
                         .rows = try rowsFromScan(arena, scan.results),
-                        .baseline = baselineFromResult(arena, baseline),
+                        .baseline = baselineFromResult(arena, baseline.result),
+                        .note = if (baseline.result == null and baseline.reason.len > 0)
+                            try std.fmt.allocPrint(arena, "no dns baseline · {s} · nothing to compare against", .{baseline.reason})
+                        else
+                            "",
                     });
                     if (scan.results.len > 0) {
                         const best = scan.results[0];
@@ -519,7 +524,7 @@ pub fn main(init: std.process.Init) !void {
                             .status = "scan-failed",
                             .scanned_at = e.scanned_at,
                             .rows = try rowsFromCache(arena, e.results),
-                            .baseline = baselineFromCache(e.baseline),
+                            .baseline = baselineFromCache(arena, e.baseline),
                             .note = try std.fmt.allocPrint(arena, "scan failed ({s}) · cached ranking shown · --force rescans", .{@errorName(err)}),
                         });
                     } else {
@@ -939,7 +944,8 @@ fn revalidatePreset(
     // measured) self-heals here: one DoH lookup plus one probe, far short
     // of a rescan — otherwise the comparison would wait for a --force.
     if (entry.baseline == null) {
-        if (measureBaseline(init, arena, def.host, probe_out, max_body)) |b| {
+        const measured = measureBaseline(init, arena, def.host, probe_out, max_body);
+        if (measured.result) |b| {
             entry.baseline = toCacheResult(arena, b);
             cache.save(init.io, arena, home_dir, entry) catch |err| {
                 std.debug.print("spinip: cache write failed: {s}\n", .{@errorName(err)});
@@ -960,7 +966,7 @@ fn revalidatePreset(
                 .status = "ok",
                 .scanned_at = entry.scanned_at,
                 .rows = try rowsFromCache(arena, entry.results),
-                .baseline = baselineFromCache(entry.baseline),
+                .baseline = baselineFromCache(arena, entry.baseline),
                 .note = try std.fmt.allocPrint(arena, "best {s} healthy · {d:.0} ms vs {d:.0} ms baseline · nothing rescanned", .{ best.ip, ms, baseline }),
             });
             return best;
@@ -993,7 +999,7 @@ fn revalidatePreset(
             .status = "degraded-recovered",
             .scanned_at = now,
             .rows = try rowsFromCache(arena, refreshed.results),
-            .baseline = baselineFromCache(refreshed.baseline),
+            .baseline = baselineFromCache(arena, refreshed.baseline),
             .note = try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms) · ranking updated", .{ best.ip, r.ip, ms }),
         });
         return refreshed.results[0];
@@ -1010,10 +1016,37 @@ fn parseIp4(text: []const u8) ?[4]u8 {
 /// given the same handshake + download treatment as the funnel. DoH
 /// bypasses /etc/hosts, so the number stays honest even when the host is
 /// already pinned.
-fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, out: *Io.Writer, max_body: u64) ?prober.Result {
-    const res = doh.resolveDomain(init.io, arena, host, out) catch return null;
-    if (res.ips.len == 0) return null;
-    return prober.measureOne(init.io, arena, res.ips[0], host, "/", max_body);
+/// Join the notes of a section with the same separator everywhere.
+fn joinNotes(arena: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    for (parts) |p| {
+        if (p.len == 0) continue;
+        if (buf.items.len > 0) try buf.appendSlice(arena, " · ");
+        try buf.appendSlice(arena, p);
+    }
+    return buf.items;
+}
+
+/// The dns baseline: the resolver's own answer, measured the same way as
+/// the candidates. `reason` says why there is none — a missing comparison
+/// must never be a silent gap.
+const BaselineProbe = struct {
+    result: ?prober.Result = null,
+    reason: []const u8 = "",
+};
+
+fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, out: *Io.Writer, max_body: u64) BaselineProbe {
+    const res = doh.resolveDomain(init.io, arena, host, out) catch {
+        return .{ .reason = "the dns lookup failed" };
+    };
+    if (res.ips.len == 0) return .{ .reason = "the host has no A record" };
+    var ip_buf: [16]u8 = undefined;
+    const ip_text = cidr.formatIp4(res.ips[0], &ip_buf);
+    const m = prober.measureOneErr(init.io, arena, res.ips[0], host, "/", max_body) catch |err| {
+        const reason = std.fmt.allocPrint(arena, "the resolver's answer {s} did not answer ({s})", .{ ip_text, @errorName(err) }) catch "out of memory";
+        return .{ .reason = reason };
+    };
+    return .{ .result = m };
 }
 
 /// The hosts line for a preset's winner: the pair that was actually
@@ -1088,6 +1121,8 @@ const Baseline = struct {
     mbps: f64,
     colo: []const u8,
     http: u16 = 0,
+    /// Which provider's published range the resolver's answer falls in.
+    cdn: []const u8 = "",
 };
 
 /// A candidate that died in the funnel, with the layer that watched it die.
@@ -1097,7 +1132,7 @@ const Failure = struct {
     reason: []const u8,
 };
 
-fn baselineFromCache(p: ?cache.ProbeResult) ?Baseline {
+fn baselineFromCache(arena: std.mem.Allocator, p: ?cache.ProbeResult) ?Baseline {
     return if (p) |b| .{
         .ip = b.ip,
         .tls_ms = b.tls_ms,
@@ -1105,6 +1140,7 @@ fn baselineFromCache(p: ?cache.ProbeResult) ?Baseline {
         .mbps = b.throughput_mbps,
         .colo = b.colo,
         .http = b.http_status,
+        .cdn = if (cidr.parseIp4(b.ip)) |ip| (cidr.classifyIp(arena, ip) orelse "") else "",
     } else null;
 }
 
@@ -1118,6 +1154,7 @@ fn baselineFromResult(arena: std.mem.Allocator, r: ?prober.Result) ?Baseline {
         .mbps = res.throughput_mbps,
         .colo = arena.dupe(u8, res.coloSlice()) catch return null,
         .http = res.http_status,
+        .cdn = cidr.classifyIp(arena, res.ip) orelse "",
     };
 }
 
@@ -1361,23 +1398,29 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                 try renderTree(out, s);
             } else {
                 if (s.is_domain) {
-                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<11} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "Mb/s", "cdn", "colo" });
+                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<5} {s:<11} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "Mb/s", "http", "cdn", "colo" });
                 } else {
-                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "Mb/s", "colo" });
+                    try out.print("  \x1b[1m{s:<3} {s:<16} {s:>8} {s:>8} {s:>8}  {s:<5} {s}\x1b[0m\n", .{ "#", "ip", "tls ms", "ttfb ms", "Mb/s", "http", "colo" });
                 }
                 const shown = if (verbosity == .full) s.rows.len else @min(3, s.rows.len);
                 for (s.rows[0..shown]) |r| {
+                    const status: []const u8 = if (r.http > 0) try std.fmt.allocPrint(arena, "{d}", .{r.http}) else "-";
                     if (s.is_domain) {
-                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, if (r.cdn.len > 0) r.cdn else "-", r.colo });
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, status, if (r.cdn.len > 0) r.cdn else "-", r.colo });
                     } else {
-                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, r.colo });
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, status, r.colo });
                     }
                 }
                 if (verbosity != .full and s.rows.len > shown) {
                     try out.print("  \x1b[2m… {d} more rows · -V for the full table\x1b[0m\n", .{s.rows.len - shown});
                 }
                 if (s.baseline) |b| {
-                    try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, b.colo });
+                    const bstatus: []const u8 = if (b.http > 0) try std.fmt.allocPrint(arena, "{d}", .{b.http}) else "-";
+                    if (s.is_domain) {
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s:<11} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, bstatus, if (b.cdn.len > 0) b.cdn else "-", b.colo });
+                    } else {
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, bstatus, b.colo });
+                    }
                 }
                 for (s.failures) |f| {
                     try out.print("  \x1b[2m✗ {s:<16} {s}: {s}\x1b[0m\n", .{ f.ip, f.stage, f.reason });
@@ -1602,7 +1645,7 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
 }
 
 const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
-const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16 };
+const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
 const FailureJson = struct { ip: []const u8, stage: []const u8, reason: []const u8 };
 const CdnJson = struct { name: []const u8, count: usize };
 const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
@@ -1634,6 +1677,7 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
                         .mbps = b.mbps,
                         .colo = b.colo,
                         .http = b.http,
+                        .cdn = if (b.cdn.len > 0) b.cdn else null,
                     } else @as(?BaselineJson, null),
                     .failures = if (s.failures.len > 0) blk: {
                         const arr = try arena.alloc(FailureJson, s.failures.len);
