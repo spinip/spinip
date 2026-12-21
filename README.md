@@ -108,7 +108,10 @@ answers does spinip redo the full ~6000-candidate sweep. The first run (or
 
 Each scan probes one IP per /24 (capped at 2000 per provider) and prints
 the top 15 edge IPs ranked by throughput, with TLS latency, TTFB and the
-datacenter (colo) each IP landed in. The human view has three tiers: the
+datacenter (colo) each IP landed in. The colo comes from a header the
+provider itself writes (Cloudflare's `cf-ray`), so it is filled in for
+Cloudflare and left empty for providers that publish no datacenter code —
+an empty cell means "the provider did not say", not "the probe failed". The human view has three tiers: the
 default is a compact tree — top 3 edges plus the dns default as leaves
 under each preset — `-v` widens to the aligned table, `-V` lists every
 row and narrates the scan live. Output is streaming: each target is
