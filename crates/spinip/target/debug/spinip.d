@@ -1,1 +1,0 @@
-/Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/target/debug/spinip: /Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/src/bin/spinip.rs /Users/l/.x-repo/github.com/spinip/spinip/crates/spinip/src/lib.rs
