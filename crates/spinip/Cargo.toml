@@ -11,6 +11,8 @@ documentation = "https://docs.rs/spinip"
 readme = "README.md"
 keywords = ["cdn", "dns", "performance", "network", "edge"]
 categories = ["network-programming", "command-line-utilities"]
+# The build directory lives inside the package; it must never be published.
+exclude = ["target/**"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
