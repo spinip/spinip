@@ -105,7 +105,7 @@ fn macosStart(io: Io, arena: std.mem.Allocator, home: ?[]const u8, out: *Io.Writ
         "cp '{s}' '{s}' && chmod 644 '{s}' && chown root:wheel '{s}' && (launchctl bootout system/{s} 2>/dev/null || true) && launchctl bootstrap system '{s}'",
         .{ staged, plist_dst, plist_dst, plist_dst, label, plist_dst },
     );
-    try sudo.run(io, arena, script, null);
+    try sudo.run(io, arena, script);
     try out.print("[service] launchd daemon installed: {s} every {d} h, RunAtLoad verifies now (log: {s})\n", .{ label, interval_secs / 3600, log_path });
 }
 
@@ -115,7 +115,7 @@ fn macosStop(io: Io, arena: std.mem.Allocator, out: *Io.Writer) !void {
         "(launchctl bootout system/{s} 2>/dev/null || true) && rm -f '{s}'",
         .{ label, plist_dst },
     );
-    try sudo.run(io, arena, script, null);
+    try sudo.run(io, arena, script);
     try out.print("[service] launchd daemon removed\n", .{});
 }
 
@@ -201,13 +201,13 @@ fn linuxStart(io: Io, arena: std.mem.Allocator, home: ?[]const u8, out: *Io.Writ
         "cp '{s}/.local/cache/spinip/spinip.service' /etc/systemd/system/spinip.service && cp '{s}/.local/cache/spinip/spinip.timer' /etc/systemd/system/spinip.timer && systemctl daemon-reload && systemctl enable --now spinip.timer",
         .{ h, h },
     );
-    try sudo.run(io, arena, script, null);
+    try sudo.run(io, arena, script);
     try out.print("[service] systemd timer installed: spinip.timer every {d} h (journal: journalctl -t spinip)\n", .{interval_secs / 3600});
 }
 
 fn linuxStop(io: Io, arena: std.mem.Allocator, out: *Io.Writer) !void {    const script =
         "(systemctl disable --now spinip.timer 2>/dev/null || true); rm -f /etc/systemd/system/spinip.timer /etc/systemd/system/spinip.service; systemctl daemon-reload";
-    try sudo.run(io, arena, script, null);
+    try sudo.run(io, arena, script);
     try out.print("[service] systemd timer removed\n", .{});
 }
 

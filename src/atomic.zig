@@ -9,6 +9,10 @@ const sudo = @import("sudo.zig");
 // file, and a run whose pins already match the block leaves the file (and
 // its mtime, and the sudo prompt) untouched.
 
+/// Where the new hosts file waits for the privileged step: the same cache
+/// directory the scan results live in, so nothing else can read it.
+pub const cache_subdir = ".local/cache/spinip";
+
 pub const marker_start = "# >>> spinip start >>>";
 pub const marker_end = "# <<< spinip end <<<";
 
@@ -34,23 +38,32 @@ pub const Outcome = enum {
     unchanged,
 };
 
-pub fn writeHosts(io: Io, arena: std.mem.Allocator, entries: []const Entry) !Outcome {
+pub fn writeHosts(io: Io, arena: std.mem.Allocator, entries: []const Entry, home: ?[]const u8) !Outcome {
     var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
     defer etc.close(io);
 
     const p = try plan(io, arena, etc, std.fs.path.basename(hosts_path), entries);
     if (!p.changed) return .unchanged;
     storeDirect(io, etc, std.fs.path.basename(hosts_path), p.new_content) catch |err| switch (err) {
-        error.AccessDenied => try storeSudo(io, arena, hosts_path, p.new_content),
+        error.AccessDenied => try storeSudo(io, arena, hosts_path, p.new_content, home),
         else => return err,
     };
     return .written;
 }
 
-pub fn cleanHosts(io: Io, arena: std.mem.Allocator) !Outcome {
+pub fn cleanHosts(io: Io, arena: std.mem.Allocator, home: ?[]const u8) !Outcome {
     var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
     defer etc.close(io);
-    return cleanIn(io, arena, etc, std.fs.path.basename(hosts_path));
+    const base = std.fs.path.basename(hosts_path);
+    const cleaned = (try cleanedContent(io, arena, etc, base)) orelse return .unchanged;
+    // Cleaning is the way out of a pin, so it needs the same privilege
+    // path apply does: a root-owned hosts file is cleaned through one
+    // sudo, exactly like it was written.
+    storeDirect(io, etc, base, cleaned) catch |err| switch (err) {
+        error.AccessDenied => try storeSudo(io, arena, hosts_path, cleaned, home),
+        else => return err,
+    };
+    return .written;
 }
 
 /// The spinip-tagged lines currently pinned in the hosts file — what
@@ -197,16 +210,23 @@ fn writeIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const
 }
 
 fn cleanIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8) !Outcome {
+    const cleaned = (try cleanedContent(io, arena, base_dir, sub_path)) orelse return .unchanged;
+    try storeDirect(io, base_dir, sub_path, cleaned);
+    return .written;
+}
+
+/// The file's content with the spinip block removed, or null when there is
+/// no block to remove.
+fn cleanedContent(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8) !?[]const u8 {
     const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20)) catch |err| switch (err) {
-        error.FileNotFound => return .unchanged,
+        error.FileNotFound => return null,
         else => return err,
     };
-    const span = (try findBlock(content)) orelse return .unchanged;
+    const span = (try findBlock(content)) orelse return null;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, content[0..span.start]);
     try out.appendSlice(arena, content[span.end..]);
-    try storeDirect(io, base_dir, sub_path, try out.toOwnedSlice(arena));
-    return .written;
+    return try out.toOwnedSlice(arena);
 }
 
 fn pinsIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8) ![]Entry {
@@ -256,12 +276,31 @@ fn storeInPlace(io: Io, base_dir: Io.Dir, sub_path: []const u8, content: []const
 /// Privilege-isolated fallback for root-owned hosts files: one sudo
 /// invocation that stages the new content in a sibling temp file and renames
 /// it over the target, so the swap stays atomic.
-fn storeSudo(io: Io, arena: std.mem.Allocator, abs_path: []const u8, content: []const u8) !void {
+fn storeSudo(io: Io, arena: std.mem.Allocator, abs_path: []const u8, content: []const u8, home: ?[]const u8) !void {
+    const h = home orelse return error.NoStagingDir;
     var seed: [8]u8 = undefined;
     io.random(&seed);
-    const tmp = try std.fmt.allocPrint(arena, "{s}.spinip{x}.tmp", .{ abs_path, @as(u64, @bitCast(seed)) });
-    const script = try std.fmt.allocPrint(arena, "cat > '{s}' && chmod 644 '{s}' && mv -f '{s}' '{s}'", .{ tmp, tmp, tmp, abs_path });
-    try sudo.run(io, arena, script, content);
+    const rand = @as(u64, @bitCast(seed));
+
+    // The content is staged in a file rather than piped in: a pipe would
+    // take the very stdin sudo needs for its password prompt.
+    var home_dir = try Io.Dir.openDirAbsolute(io, h, .{});
+    defer home_dir.close(io);
+    try home_dir.createDirPath(io, cache_subdir);
+    const staged = try std.fmt.allocPrint(arena, "{s}/hosts.staged.{x}", .{ cache_subdir, rand });
+    var af = try home_dir.createFileAtomic(io, staged, .{ .make_path = true, .replace = true, .permissions = @enumFromInt(0o600) });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, content);
+    try af.replace(io);
+
+    const staged_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ h, staged });
+    const tmp = try std.fmt.allocPrint(arena, "{s}.spinip{x}.tmp", .{ abs_path, rand });
+    const script = try std.fmt.allocPrint(
+        arena,
+        "cp '{s}' '{s}' && chmod 644 '{s}' && mv -f '{s}' '{s}' && rm -f '{s}'",
+        .{ staged_path, tmp, tmp, tmp, abs_path, staged_path },
+    );
+    try sudo.run(io, arena, script);
 }
 
 // ---------------------------------------------------------------- tests

@@ -40,11 +40,9 @@ pub fn argvForExe(script: []const u8, as_root: bool, exe: []const u8) []const []
         &.{ exe, "/bin/sh", "-c", script };
 }
 
-pub fn run(io: Io, arena: std.mem.Allocator, script: []const u8, stdin_content: ?[]const u8) !void {
+pub fn run(io: Io, arena: std.mem.Allocator, script: []const u8) !void {
     if (comptime @import("builtin").os.tag == .windows) return error.Unsupported;
-    const as_root = isRoot();
-    if (stdin_content) |content| return runWithStdin(io, script, content, as_root);
-    return runCaptured(io, arena, script, as_root, sudo_exe);
+    return runCaptured(io, arena, script, isRoot(), sudo_exe);
 }
 
 /// No stdin: capture both streams so a failure can be reported with the
@@ -58,30 +56,6 @@ fn runCaptured(io: Io, arena: std.mem.Allocator, script: []const u8, as_root: bo
     if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
     if (result.stdout.len > 0) std.debug.print("{s}", .{result.stdout});
     return error.CommandFailed;
-}
-
-/// With stdin: the hosts swap pipes its new content in. The child writes
-/// nothing to stdout here, so both streams are inherited — the reader sees
-/// the shell's own complaint live, and no pipe can fill up and stall.
-fn runWithStdin(io: Io, script: []const u8, content: []const u8, as_root: bool) !void {
-    var child = try std.process.spawn(io, .{
-        .argv = argvFor(script, as_root),
-        .stdin = .pipe,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
-    defer child.kill(io);
-
-    // A refused sudo closes the pipe early; the wait below reports it.
-    child.stdin.?.writeStreamingAll(io, content) catch |err| switch (err) {
-        error.BrokenPipe => {},
-        else => return err,
-    };
-    child.stdin.?.close(io);
-    child.stdin = null;
-
-    const term = try child.wait(io);
-    if (!term.success()) return error.CommandFailed;
 }
 
 // ---------------------------------------------------------------- tests

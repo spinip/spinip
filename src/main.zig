@@ -151,7 +151,7 @@ pub fn main(init: std.process.Init) !void {
 
     switch (action) {
         .clean => {
-            const outcome = atomic.cleanHosts(init.io, arena) catch |err| {
+            const outcome = atomic.cleanHosts(init.io, arena, init.environ_map.get("HOME")) catch |err| {
                 std.debug.print("spinip: cleaning {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
                 std.process.exit(1);
             };
@@ -568,7 +568,7 @@ pub fn main(init: std.process.Init) !void {
             } else if (pins.items.len == 0) {
                 try emitter.emit(.{ .kind = .status, .phase = "hosts", .outcome = "untouched" });
             } else {
-                const outcome = atomic.writeHosts(init.io, arena, pins.items) catch |err| {
+                const outcome = atomic.writeHosts(init.io, arena, pins.items, init.environ_map.get("HOME")) catch |err| {
                     std.debug.print("spinip: writing {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
                     std.process.exit(1);
                 };
@@ -1686,6 +1686,9 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
         try out.writeAll("---\n");
         switch (s.kind) {
             .ranking => {
+                // The same tag the JSON output carries, so a client reads
+                // one shape whichever format it asked for.
+                try out.writeAll("kind: ranking\n");
                 try out.print("preset: {s}\n", .{try ymlQuote(arena, s.preset)});
                 if (s.path.len > 0 and !std.mem.eql(u8, s.path, "/")) try out.print("path: {s}\n", .{try ymlQuote(arena, s.path)});
                 try out.print("source: {s}\n", .{try ymlQuote(arena, s.source)});
@@ -2075,7 +2078,7 @@ test "renderers agree on the section structure" {
         defer buf.deinit();
         try renderYml(arena, &buf.writer, &sections);
         const text = buf.written();
-        try testing.expect(std.mem.indexOf(u8, text, "---\npreset: \"example.com\"\nsource: \"cache\"\nstatus: \"ok\"\nscanned_at: 1766100000\n") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "---\nkind: ranking\npreset: \"example.com\"\nsource: \"cache\"\nstatus: \"ok\"\nscanned_at: 1766100000\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "resolved: 3\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "on: [\"fastly\", \"cloudflare\"]\n") != null);
         try testing.expect(std.mem.indexOf(u8, text, "baseline: { ip: \"172.64.35.99\", tls_ms: 180.20, ttfb_ms: 190.00, mbps: 6.40, colo: \"SIN\", http: 200 }\n") != null);
