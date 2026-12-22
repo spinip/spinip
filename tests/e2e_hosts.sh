@@ -83,6 +83,10 @@ mkdir -p "$TMP/home"
 code="$(run --config "$TMP/spinip.json" apply cloudflare --tsv)"
 check "$([ "$code" = "0" ] && echo 0 || echo 1)" "apply exits 0 (got $code)"
 [ "$code" = "0" ] || sed 's/^/    stderr: /' "$TMP/err" >&2
+# The measurement's own words: a scan that found nothing is a fact about
+# the network, and the reader needs to see it.
+sed 's/^/    stdout: /' "$TMP/out" >&2
+sed 's/^/    stderr: /' "$TMP/err" >&2
 
 grep -q "speed.cloudflare.com" "$HOSTS"
 check $? "the pin is in the hosts file"
