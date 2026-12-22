@@ -89,13 +89,26 @@ fn findBlock(content: []const u8) !?Span {
             start = off;
         } else if (isMarkerLine(line, marker_end)) {
             if (start == null) return error.StrayMarker;
-            return Span{ .start = start.?, .end = if (nl < content.len) nl + 1 else content.len };
+            // The block owns the line ending that separates it from the
+            // file's own content: apply always puts one there, and taking
+            // the block away has to take it along — or the file comes back
+            // with a newline it never had.
+            const s = start.? - blockSeparatorLen(content, start.?);
+            return Span{ .start = s, .end = if (nl < content.len) nl + 1 else content.len };
         }
         if (nl == content.len) break;
         off = nl + 1;
     }
     if (start != null) return error.UnterminatedBlock;
     return null;
+}
+
+/// How many bytes of line ending sit right before the block's first
+/// marker: two for CRLF, one for LF, none when the block opens the file.
+fn blockSeparatorLen(content: []const u8, start: usize) usize {
+    if (start >= 2 and content[start - 1] == '\n' and content[start - 2] == '\r') return 2;
+    if (start >= 1 and content[start - 1] == '\n') return 1;
+    return 0;
 }
 
 fn isMarkerLine(line: []const u8, marker: []const u8) bool {
@@ -140,7 +153,7 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
     }
 
     const block = try renderBlock(arena, entries, preserved.items, eol);
-    const new_content = try splice(arena, content, span, block);
+    const new_content = try splice(arena, content, span, block, eol);
     return .{ .new_content = new_content, .changed = !std.mem.eql(u8, new_content, content) };
 }
 
@@ -183,19 +196,25 @@ fn lineEndingOf(content: []const u8) []const u8 {
     return "\n";
 }
 
-fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []const u8) ![]const u8 {
+fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []const u8, eol: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (span) |s| {
         try out.appendSlice(arena, content[0..s.start]);
+        // The separator belongs to the block, so it goes back with it —
+        // unless the file was empty, which is the one case where the
+        // block opens the file and owns no separator.
+        if (s.start > 0) try out.appendSlice(arena, eol);
         try out.appendSlice(arena, block);
         try out.appendSlice(arena, content[s.end..]);
         return out.toOwnedSlice(arena);
     }
     if (content.len > 0) {
         try out.appendSlice(arena, content);
-        // No decorative blank separator: clean must restore the pre-spinip
-        // file byte for byte, so append nothing beyond newline termination.
-        if (content[content.len - 1] != '\n') try out.append(arena, '\n');
+        // One line ending separates the file's own content from the block,
+        // and the block owns it: clean takes it away with the block, so the
+        // file comes back exactly as it was — including a file that ended
+        // without a newline of its own.
+        try out.appendSlice(arena, eol);
     }
     try out.appendSlice(arena, block);
     return out.toOwnedSlice(arena);
@@ -494,4 +513,43 @@ test "an LF hosts file keeps its line endings" {
     const after = try readBack(io, arena, tmp.dir, "hosts");
     try testing.expect(std.mem.indexOf(u8, after, marker_start ++ "\n") != null);
     try testing.expect(std.mem.indexOf(u8, after, "\r") == null);
+}
+
+test "a hosts file that ends without a newline comes back exactly" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Docker writes /etc/hosts without a trailing newline; the block must
+    // not quietly add one.
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost");
+
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+
+    try testing.expectEqual(Outcome.written, try cleanIn(io, arena, tmp.dir, "hosts"));
+    try testing.expectEqualStrings(
+        "127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost",
+        try readBack(io, arena, tmp.dir, "hosts"),
+    );
+}
+
+test "a second write over the same block changes nothing" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1\tlocalhost\n");
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+    _ = try writeIn(io, arena, tmp.dir, "hosts", &entries);
+    const once = try readBack(io, arena, tmp.dir, "hosts");
+
+    try testing.expectEqual(Outcome.unchanged, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+    try testing.expectEqualStrings(once, try readBack(io, arena, tmp.dir, "hosts"));
 }

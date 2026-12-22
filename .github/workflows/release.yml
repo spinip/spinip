@@ -34,6 +34,17 @@ jobs:
       - name: Unit tests
         run: zig build test --summary all
 
+      # The same contract the ci matrix checks, so a tag cannot cut a
+      # release whose CLI answers differently than it did on main.
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: CLI contract
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/cli_contract.sh
+
   build:
     needs: gate
     name: ${{ matrix.target }}

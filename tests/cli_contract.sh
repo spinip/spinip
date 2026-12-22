@@ -10,6 +10,8 @@
 set -u
 
 SPINIP="${SPINIP:-./zig-out/bin/spinip}"
+# On Windows the built binary carries an extension the script never names.
+if [ ! -x "$SPINIP" ] && [ -x "$SPINIP.exe" ]; then SPINIP="$SPINIP.exe"; fi
 TMP="$(mktemp -d 2>/dev/null || mktemp -d -t spinip)"
 trap 'rm -rf "$TMP"' EXIT
 OUT="$TMP/out"

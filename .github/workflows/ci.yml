@@ -1,9 +1,14 @@
 name: ci
 
-# The standing quality bar: unit tests on both desktop OSes, then a real
-# runtime smoke of the Linux binary inside a container — the networked
-# environment a laptop cannot always provide. A release is cut from a commit
-# whose ci run is green; the release workflow re-runs the same gate.
+# The standing quality bar, in three layers:
+#
+#   unit      — the Zig tests, on every platform the tool runs on
+#   contract  — what the CLI exits with and prints, offline, the same file everywhere
+#   e2e       — a real measurement, a real hosts file, a real scheduled job
+#
+# The e2e layer is per platform because the scheduler is: launchd on macOS,
+# systemd on Linux, a scheduled task on Windows. A release is cut from a
+# commit whose ci run is green; the release workflow re-runs the same gate.
 
 on:
   push:
@@ -18,43 +23,105 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig
-        run: |
-          case "${RUNNER_OS}" in
-            Linux) plat="x86_64-linux" ;;
-            # uname -m says arm64 on Apple Silicon; Zig names it aarch64.
-            macOS) plat="$(uname -m | sed 's/^arm64$/aarch64/')-macos" ;;
-          esac
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-${plat}-${ZIG_VERSION}.tar.xz"
-          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"${plat}\".shasum")"
-          curl -fsSL "${url}" -o /tmp/zig.tar.xz
-          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
-          echo "${RUNNER_TEMP}/zig-${plat}-${ZIG_VERSION}" >> "${GITHUB_PATH}"
-          "${RUNNER_TEMP}/zig-${plat}-${ZIG_VERSION}/zig" version
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Unit tests
         run: zig build test --summary all
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: CLI contract
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/cli_contract.sh
+
+  e2e-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      # The hosts file needs root; the runner gives it without a prompt.
+      - name: Hosts, end to end
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: sudo -n env "SPINIP=$SPINIP" bash tests/e2e_hosts.sh
+
+      - name: Scheduler, end to end
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/e2e_service.sh
+
+  e2e-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      # launchd is the macOS scheduler; the runner's sudo needs no prompt.
+      - name: Scheduler, end to end
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/e2e_service.sh
+
+  e2e-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+
+      # The runner's user is an administrator, so the hosts file and the
+      # scheduled task are written without any prompt.
+      - name: Hosts, end to end
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/e2e_hosts.sh
+
+      - name: Scheduler, end to end
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/e2e_service.sh
 
   container-smoke:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          sum="$(curl -fsSL https://ziglang.org/download/index.json | jq -r ".[\"${ZIG_VERSION}\"].\"x86_64-linux\".shasum")"
-          curl -fsSL "${url}" -o /tmp/zig.tar.xz
-          echo "${sum}  /tmp/zig.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/zig.tar.xz -C "${RUNNER_TEMP}"
-          echo "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}" >> "${GITHUB_PATH}"
-          "${RUNNER_TEMP}/zig-x86_64-linux-${ZIG_VERSION}/zig" version
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Build Linux binary
         run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu --summary all
@@ -63,7 +130,7 @@ jobs:
       # so the in-place write path gets exercised on every push too).
       - name: Runtime smoke in a container
         run: |
-          docker run --rm -v "$PWD/zig-out/bin:/x:ro" ubuntu:24.04 bash -c '
+          docker run --rm -v "$PWD/zig-out/bin:/x:ro" -v "$PWD/tests:/tests:ro" ubuntu:24.04 bash -c '
             set -e
             /x/spinip --version
             timeout 300 /x/spinip check cloudflare --tsv
@@ -73,9 +140,5 @@ jobs:
             replay="$(timeout 300 /x/spinip check cloudflare --tsv)"
             printf "%s\n" "$replay"
             printf "%s\n" "$replay" | grep -q "^cloudflare" || { echo "cached replay lost its ranking"; exit 1; }
-            printf "# >>> spinip start >>>\n104.18.42.189 speed.cloudflare.com # spinip:cloudflare\n# <<< spinip end <<<\n" >> /etc/hosts
-            /x/spinip clean
-            /x/spinip clean
-            grep -q spinip /etc/hosts && { echo "spinip block survived clean"; exit 1; } || true
-            echo "container smoke ok"
+            SPINIP=/x/spinip bash /tests/e2e_hosts.sh
           '
