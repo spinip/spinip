@@ -364,10 +364,19 @@ const DeadlineReader = struct {
         var iovecs: [8][]u8 = undefined;
         const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
         const dest = iovecs[0..dest_n];
-        const op = self.io.operateTimeout(
-            .{ .net_read = .{ .socket_handle = self.handle, .data = dest } },
-            self.deadline,
-        ) catch return error.ReadFailed;
+        // The timed read is a POSIX path: the Io's concurrent net_read is
+        // unimplemented on Windows, where it answers ConcurrencyUnavailable.
+        // There the read waits for the socket instead, and the deadline is
+        // the operating system's own.
+        const op = if (comptime @import("builtin").os.tag == .windows)
+            self.io.operate(
+                .{ .net_read = .{ .socket_handle = self.handle, .data = dest } },
+            ) catch return error.ReadFailed
+        else
+            self.io.operateTimeout(
+                .{ .net_read = .{ .socket_handle = self.handle, .data = dest } },
+                self.deadline,
+            ) catch return error.ReadFailed;
         const rr = op.net_read catch return error.ReadFailed;
         if (rr.data_len == 0) return error.EndOfStream;
         if (rr.data_len > data_size) {
