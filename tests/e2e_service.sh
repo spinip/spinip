@@ -87,7 +87,9 @@ linux)
 	check $? "and the timer is running"
 	;;
 windows)
-	schtasks /Query /TN spinip >/dev/null 2>&1
+	# MSYS turns a leading slash into a path, so /Query would reach
+	# schtasks as a directory name. The doubled slash is the escape.
+	schtasks //Query //TN spinip >/dev/null 2>&1
 	check $? "the scheduled task is there"
 	;;
 esac
@@ -103,7 +105,7 @@ linux)
 	check $? "the timer runs spinip apply"
 	;;
 windows)
-	schtasks /Query /TN spinip /FO LIST 2>/dev/null | grep -qi "apply"
+	schtasks //Query //TN spinip //FO LIST 2>/dev/null | grep -qi "apply"
 	check $? "the task runs spinip apply"
 	;;
 esac
@@ -127,7 +129,7 @@ linux)
 	check $? "the timer is gone"
 	;;
 windows)
-	schtasks /Query /TN spinip >/dev/null 2>&1
+	schtasks //Query //TN spinip >/dev/null 2>&1
 	[ $? -ne 0 ]
 	check $? "the scheduled task is gone"
 	;;
