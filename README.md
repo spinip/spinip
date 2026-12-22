@@ -13,10 +13,10 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
 - **Tiny, dependency-free** — ~95% Zig standard library (`std.net`, `std.crypto.tls`, `std.json`, `std.Thread.Pool`); a single 1–2 MB static binary per platform.
-- **Three sources, one interface** — every IP source implements `IpProvider`:
+- **Three sources of candidates**:
   - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny, Gcore, Imperva, CacheFly, Azure Front Door)
   - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
-  - **Static** — your own multi-node list from `spinip.json`
+  - **Static** — your own list, from `spinip.json`: `spinip --config spinip.json check mycdn` measures exactly the addresses you name, every time
 
 > [!NOTE]
 > SpinIP is intended **for lawful network connectivity testing, operations monitoring, and evaluation of self-hosted multi-node links only.**
@@ -47,6 +47,7 @@ spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
 spinip check --lite          # metered link: cap every download at the first 64 KiB
 spinip test cdn.jsdelivr.net --prefer cloudflare   # race just one provider's candidates
+spinip --config spinip.json  # your own candidate list, measured as given
 spinip -v                    # the table view (default: compact tree); -V lists everything live
 ```
 
@@ -189,6 +190,26 @@ sections, err := client.Check("github")
 Both need the CLI **0.2.0 or newer** — that is where the JSON output gained
 its `kind` tag.
 
+## Your own candidates
+
+`spinip.json` names the addresses to measure, instead of sampling a
+provider's published ranges:
+
+```json
+{
+  "presets": {
+    "cloudflare": ["104.18.42.189", "172.64.50.179"],
+    "mycdn": { "host": "my.cdn.example", "ips": ["203.0.113.7"] }
+  }
+}
+```
+
+The array form replaces a built-in preset's candidates and keeps its host;
+the object form names the host too, so it can introduce a preset the
+binary never heard of. The same addresses are measured in the same order
+every time — which is what makes a run repeatable, and what lets a test
+drive the whole path without asking a range for a fresh sample.
+
 ## How it works
 
 Candidates flow through a measurement funnel, so slow or dead nodes never waste time in the expensive stages:
@@ -234,7 +255,7 @@ hosts write) only happen when something actually changed:
 - [x] M1 — probe funnel: `spinip --dry-run --preset <name>` prints a real ranking
 - [x] M2 — atomic, idempotent hosts refresh + verbs + DNS flush + `service` + output modes
 - [x] M3a — `spinip test <domain>...`: DoH aggregation across public resolvers + ranking
-- [ ] M3b — fast health check, `--config`, pinning bare domains
+- [ ] M3b — fast health check, pinning bare domains (`--config` shipped)
 - [x] M4 — v0.1.0 release
 - [x] M5 — `--lite` metered mode, `--prefer` provider filter, HTTP status + failure attribution
 

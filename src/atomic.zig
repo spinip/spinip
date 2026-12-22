@@ -16,6 +16,12 @@ pub const cache_subdir = ".local/cache/spinip";
 pub const marker_start = "# >>> spinip start >>>";
 pub const marker_end = "# <<< spinip end <<<";
 
+/// When the file's own last line has no newline of its own, the block
+/// cannot start on a line of its own without one being added. That one
+/// newline is spinip's, so the marker says so — and clean takes it away
+/// again, leaving the file byte for byte what it was.
+pub const marker_start_added = "# >>> spinip start >>> (added a newline)";
+
 pub const Entry = struct {
     /// Provider this line belongs to. A line tagged `spinip:<owner>` whose
     /// owner is not part of the current run is preserved verbatim, so
@@ -76,25 +82,32 @@ pub fn listPins(io: Io, arena: std.mem.Allocator) ![]Entry {
 
 /// Byte range of the spinip block: the first byte of the start-marker line
 /// through the first byte after the end-marker line's newline.
-const Span = struct { start: usize, end: usize };
+const Span = struct {
+    start: usize,
+    end: usize,
+    /// The block added a newline before itself to start on a line of its
+    /// own; that newline belongs to the block.
+    added_newline: bool = false,
+};
 
 fn findBlock(content: []const u8) !?Span {
     var start: ?usize = null;
+    var added = false;
     var off: usize = 0;
     while (off <= content.len) {
         const nl = std.mem.indexOfScalarPos(u8, content, off, '\n') orelse content.len;
         const line = content[off..nl];
-        if (isMarkerLine(line, marker_start)) {
+        if (isMarkerLine(line, marker_start) or isMarkerLine(line, marker_start_added)) {
             if (start != null) return error.StrayMarker;
             start = off;
+            added = isMarkerLine(line, marker_start_added);
         } else if (isMarkerLine(line, marker_end)) {
             if (start == null) return error.StrayMarker;
-            // The block owns the line ending that separates it from the
-            // file's own content: apply always puts one there, and taking
-            // the block away has to take it along — or the file comes back
-            // with a newline it never had.
-            const s = start.? - blockSeparatorLen(content, start.?);
-            return Span{ .start = s, .end = if (nl < content.len) nl + 1 else content.len };
+            // A newline the block added to start on a line of its own
+            // belongs to the block: taking the block away takes it along,
+            // or the file comes back with a newline it never had.
+            const s = if (added and start.? > 0 and content[start.? - 1] == '\n') start.? - 1 else start.?;
+            return Span{ .start = s, .end = if (nl < content.len) nl + 1 else content.len, .added_newline = added };
         }
         if (nl == content.len) break;
         off = nl + 1;
@@ -103,16 +116,14 @@ fn findBlock(content: []const u8) !?Span {
     return null;
 }
 
-/// How many bytes of line ending sit right before the block's first
-/// marker: two for CRLF, one for LF, none when the block opens the file.
-fn blockSeparatorLen(content: []const u8, start: usize) usize {
-    if (start >= 2 and content[start - 1] == '\n' and content[start - 2] == '\r') return 2;
-    if (start >= 1 and content[start - 1] == '\n') return 1;
-    return 0;
-}
-
 fn isMarkerLine(line: []const u8, marker: []const u8) bool {
     return std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), marker);
+}
+
+/// Any of the block's own marker lines — including the variant that says
+/// a newline was added before the block.
+fn isBlockMarker(line: []const u8) bool {
+    return isMarkerLine(line, marker_start) or isMarkerLine(line, marker_start_added) or isMarkerLine(line, marker_end);
 }
 
 const Plan = struct {
@@ -130,13 +141,17 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
     // CRLF, and a block written with LF into it is a block half the file
     // no longer agrees with.
     const eol = lineEndingOf(content);
+    // A file whose last line has no newline of its own needs one before
+    // the block can start on a line of its own. The old block knows whether
+    // it added one; a first write decides by looking at the file.
+    const added_newline = if (span) |sp| sp.added_newline else (content.len > 0 and content[content.len - 1] != '\n');
 
     // Lines the current run does not re-own survive verbatim.
     var preserved: std.ArrayList([]const u8) = .empty;
     if (span) |s| {
         var it = std.mem.splitScalar(u8, content[s.start..s.end], '\n');
         while (it.next()) |line| {
-            if (isMarkerLine(line, marker_start) or isMarkerLine(line, marker_end)) continue;
+            if (isBlockMarker(line)) continue;
             const t = std.mem.trim(u8, line, " \t\r");
             if (t.len == 0) continue;
             var replaced = false;
@@ -152,8 +167,8 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
         }
     }
 
-    const block = try renderBlock(arena, entries, preserved.items, eol);
-    const new_content = try splice(arena, content, span, block, eol);
+    const block = try renderBlock(arena, entries, preserved.items, eol, added_newline);
+    const new_content = try splice(arena, content, span, block, added_newline);
     return .{ .new_content = new_content, .changed = !std.mem.eql(u8, new_content, content) };
 }
 
@@ -166,9 +181,9 @@ fn ownerOf(line: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
-fn renderBlock(arena: std.mem.Allocator, entries: []const Entry, preserved: []const []const u8, eol: []const u8) ![]const u8 {
+fn renderBlock(arena: std.mem.Allocator, entries: []const Entry, preserved: []const []const u8, eol: []const u8, added_newline: bool) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(arena, marker_start);
+    try buf.appendSlice(arena, if (added_newline) marker_start_added else marker_start);
     try buf.appendSlice(arena, eol);
     for (preserved) |line| {
         try buf.appendSlice(arena, line);
@@ -196,27 +211,16 @@ fn lineEndingOf(content: []const u8) []const u8 {
     return "\n";
 }
 
-fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []const u8, eol: []const u8) ![]const u8 {
+fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []const u8, added_newline: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    if (span) |s| {
-        try out.appendSlice(arena, content[0..s.start]);
-        // The separator belongs to the block, so it goes back with it —
-        // unless the file was empty, which is the one case where the
-        // block opens the file and owns no separator.
-        if (s.start > 0) try out.appendSlice(arena, eol);
-        try out.appendSlice(arena, block);
-        try out.appendSlice(arena, content[s.end..]);
-        return out.toOwnedSlice(arena);
-    }
-    if (content.len > 0) {
-        try out.appendSlice(arena, content);
-        // One line ending separates the file's own content from the block,
-        // and the block owns it: clean takes it away with the block, so the
-        // file comes back exactly as it was — including a file that ended
-        // without a newline of its own.
-        try out.appendSlice(arena, eol);
-    }
+    const head = if (span) |s| content[0..s.start] else content;
+    try out.appendSlice(arena, head);
+    // The one newline the block may have added to start on a line of its
+    // own goes before it, and the marker says so, so clean can take it
+    // away with the block.
+    if (added_newline) try out.append(arena, '\n');
     try out.appendSlice(arena, block);
+    if (span) |s| try out.appendSlice(arena, content[s.end..]);
     return out.toOwnedSlice(arena);
 }
 
@@ -257,7 +261,7 @@ fn pinsIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const 
     var out: std.ArrayList(Entry) = .empty;
     var it = std.mem.splitScalar(u8, content[span.start..span.end], '\n');
     while (it.next()) |line| {
-        if (isMarkerLine(line, marker_start) or isMarkerLine(line, marker_end)) continue;
+        if (isBlockMarker(line)) continue;
         const t = std.mem.trim(u8, line, " \t\r");
         if (t.len == 0) continue;
         const owner = ownerOf(t) orelse continue;
@@ -552,4 +556,51 @@ test "a second write over the same block changes nothing" {
 
     try testing.expectEqual(Outcome.unchanged, try writeIn(io, arena, tmp.dir, "hosts", &entries));
     try testing.expectEqualStrings(once, try readBack(io, arena, tmp.dir, "hosts"));
+}
+
+test "the block does not add a blank line to a file that ends with a newline" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1\tlocalhost\n");
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+    _ = try writeIn(io, arena, tmp.dir, "hosts", &entries);
+
+    // The file's own last line ends where it did; the block starts on the
+    // next line, with nothing in between.
+    const after = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.indexOf(u8, after, "127.0.0.1\tlocalhost\n" ++ marker_start) != null);
+    try testing.expect(std.mem.indexOf(u8, after, "\n\n") == null);
+
+    // And the marker is the plain one: nothing was added.
+    try testing.expect(std.mem.indexOf(u8, after, marker_start ++ "\n") != null);
+}
+
+test "a second write over a block that added a newline does not duplicate it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1\tlocalhost");
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+    const once = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.indexOf(u8, once, marker_start_added) != null);
+    try testing.expect(std.mem.indexOf(u8, once, marker_start ++ "\n") == null);
+
+    // The second write replaces the block, not stacks another one on it.
+    try testing.expectEqual(Outcome.unchanged, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+    try testing.expectEqualStrings(once, try readBack(io, arena, tmp.dir, "hosts"));
+
+    // And the file still comes back exactly.
+    try testing.expectEqual(Outcome.written, try cleanIn(io, arena, tmp.dir, "hosts"));
+    try testing.expectEqualStrings("127.0.0.1\tlocalhost", try readBack(io, arena, tmp.dir, "hosts"));
 }

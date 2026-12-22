@@ -59,8 +59,8 @@ trap restore EXIT
 # even in a CRLF file.
 strip_block() {
 	awk '
-		/^# >>> spinip start >>>\r?$/ { skip = 1; next }
-		/^# <<< spinip end <<<\r?$/ { skip = 0; next }
+		/^# >>> spinip start >>>/ { skip = 1; next }
+		/^# <<< spinip end <<</ { skip = 0; next }
 		skip != 1 { print }
 	' "$1"
 }
