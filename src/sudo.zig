@@ -45,17 +45,27 @@ pub fn run(io: Io, arena: std.mem.Allocator, script: []const u8) !void {
     return runCaptured(io, arena, script, isRoot(), sudo_exe);
 }
 
-/// No stdin: capture both streams so a failure can be reported with the
-/// command's own diagnosis instead of a bare error name.
+/// No stdin: the child's stdout is dropped (a privileged step's chatter
+/// must not land in spinip's machine output) and its stderr is inherited,
+/// so the reader sees the command's own diagnosis — "systemctl: not
+/// found" — as it happens, not swallowed behind an error name.
+///
+/// Nothing is piped: a pipe the parent never drains is a pipe the child
+/// can fill and stall on.
 fn runCaptured(io: Io, arena: std.mem.Allocator, script: []const u8, as_root: bool, exe: []const u8) !void {
-    const result = std.process.run(arena, io, .{ .argv = argvForExe(script, as_root, exe) }) catch |err| switch (err) {
+    _ = arena;
+    var child = std.process.spawn(io, .{
+        .argv = argvForExe(script, as_root, exe),
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    }) catch |err| switch (err) {
         error.FileNotFound => return error.EscalationFailed,
         else => return err,
     };
-    if (result.term.success()) return;
-    if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
-    if (result.stdout.len > 0) std.debug.print("{s}", .{result.stdout});
-    return error.CommandFailed;
+    defer child.kill(io);
+    const term = try child.wait(io);
+    if (!term.success()) return error.CommandFailed;
 }
 
 // ---------------------------------------------------------------- tests
