@@ -100,6 +100,10 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
         else => return err,
     };
     const span = try findBlock(content);
+    // The block speaks the file's own line ending: a Windows hosts file is
+    // CRLF, and a block written with LF into it is a block half the file
+    // no longer agrees with.
+    const eol = lineEndingOf(content);
 
     // Lines the current run does not re-own survive verbatim.
     var preserved: std.ArrayList([]const u8) = .empty;
@@ -122,7 +126,7 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
         }
     }
 
-    const block = try renderBlock(arena, entries, preserved.items);
+    const block = try renderBlock(arena, entries, preserved.items, eol);
     const new_content = try splice(arena, content, span, block);
     return .{ .new_content = new_content, .changed = !std.mem.eql(u8, new_content, content) };
 }
@@ -136,20 +140,34 @@ fn ownerOf(line: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
-fn renderBlock(arena: std.mem.Allocator, entries: []const Entry, preserved: []const []const u8) ![]const u8 {
+fn renderBlock(arena: std.mem.Allocator, entries: []const Entry, preserved: []const []const u8, eol: []const u8) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(arena, marker_start ++ "\n");
+    try buf.appendSlice(arena, marker_start);
+    try buf.appendSlice(arena, eol);
     for (preserved) |line| {
         try buf.appendSlice(arena, line);
-        try buf.append(arena, '\n');
+        try buf.appendSlice(arena, eol);
     }
     for (entries) |e| {
         const sep: []const u8 = if (e.note.len > 0 and e.note[0] != ' ') " " else "";
-        const line = try std.fmt.allocPrint(arena, "{s:<16} {s:<26} # spinip:{s}{s}{s}\n", .{ e.ip, e.host, e.owner, sep, e.note });
+        const line = try std.fmt.allocPrint(arena, "{s:<16} {s:<26} # spinip:{s}{s}{s}", .{ e.ip, e.host, e.owner, sep, e.note });
         try buf.appendSlice(arena, line);
+        try buf.appendSlice(arena, eol);
     }
-    try buf.appendSlice(arena, marker_end ++ "\n");
+    try buf.appendSlice(arena, marker_end);
+    try buf.appendSlice(arena, eol);
     return buf.toOwnedSlice(arena);
+}
+
+/// The line ending a file already uses: CRLF if any line ends that way,
+/// LF otherwise. An empty file gets LF.
+fn lineEndingOf(content: []const u8) []const u8 {
+    var off: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, content, off, '\n')) |nl| {
+        if (nl > 0 and content[nl - 1] == '\r') return "\r\n";
+        off = nl + 1;
+    }
+    return "\n";
 }
 
 fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []const u8) ![]const u8 {
@@ -243,7 +261,7 @@ fn storeSudo(io: Io, arena: std.mem.Allocator, abs_path: []const u8, content: []
     io.random(&seed);
     const tmp = try std.fmt.allocPrint(arena, "{s}.spinip{x}.tmp", .{ abs_path, @as(u64, @bitCast(seed)) });
     const script = try std.fmt.allocPrint(arena, "cat > '{s}' && chmod 644 '{s}' && mv -f '{s}' '{s}'", .{ tmp, tmp, tmp, abs_path });
-    try sudo.run(io, script, content);
+    try sudo.run(io, arena, script, content);
 }
 
 // ---------------------------------------------------------------- tests
@@ -384,4 +402,57 @@ test "pinsIn reads back owner, host and note, skipping foreign lines" {
     try testing.expectEqualStrings("tls 130ms 11.0Mb/s SIN", pins[0].note);
     try testing.expectEqualStrings("fastly", pins[1].owner);
     try testing.expectEqualStrings("", pins[1].note);
+}
+
+test "a CRLF hosts file keeps its line endings" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Windows hosts files are CRLF; the block must speak the same.
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1\tlocalhost\r\n255.255.255.255\tbroadcasthost\r\n");
+
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+    try testing.expectEqual(Outcome.written, try writeIn(io, arena, tmp.dir, "hosts", &entries));
+
+    const after = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.indexOf(u8, after, marker_start ++ "\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, after, marker_end ++ "\r\n") != null);
+    // No bare LF anywhere: every newline is part of a CRLF.
+    var off: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, after, off, '\n')) |nl| {
+        try testing.expect(nl > 0 and after[nl - 1] == '\r');
+        off = nl + 1;
+    }
+
+    // And it round-trips: the pins read back, and clean restores the file.
+    const pins = try pinsIn(io, arena, tmp.dir, "hosts");
+    try testing.expectEqual(@as(usize, 1), pins.len);
+    try testing.expectEqualStrings("104.16.1.1", pins[0].ip);
+
+    try testing.expectEqual(Outcome.written, try cleanIn(io, arena, tmp.dir, "hosts"));
+    try testing.expectEqualStrings(
+        "127.0.0.1\tlocalhost\r\n255.255.255.255\tbroadcasthost\r\n",
+        try readBack(io, arena, tmp.dir, "hosts"),
+    );
+}
+
+test "an LF hosts file keeps its line endings" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try seedFile(io, tmp.dir, "hosts", "127.0.0.1\tlocalhost\n");
+    const entries = [_]Entry{.{ .owner = "cloudflare", .ip = "104.16.1.1", .host = "speed.cloudflare.com" }};
+    _ = try writeIn(io, arena, tmp.dir, "hosts", &entries);
+
+    const after = try readBack(io, arena, tmp.dir, "hosts");
+    try testing.expect(std.mem.indexOf(u8, after, marker_start ++ "\n") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "\r") == null);
 }

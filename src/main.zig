@@ -4,6 +4,7 @@ const Io = std.Io;
 const atomic = @import("atomic.zig");
 const cache = @import("cache.zig");
 const cidr = @import("cidr.zig");
+const config = @import("config.zig");
 const doh = @import("doh.zig");
 const flush = @import("flush.zig");
 const prober = @import("prober.zig");
@@ -41,7 +42,7 @@ const usage =
     \\      --lite                     metered links: cap every download at the first 64 KiB (bounds a whole scan to a few MB on the wire, whatever the link speed); lite measurements keep their own cache
     \\      --prefer <name>            domain tests only: race just this provider's candidates (cloudflare | cf | fastly | ...)
     \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor
-    \\      --config <path>            provider config (spinip.json)
+    \\      --config <path>            provider config (spinip.json): the candidate list for a preset
     \\      --concurrency <n>          max parallel probes (default 128)
     \\      --tsv                      wide TSV: one row per target — preset, top1..3, dns default, on, status
     \\      --tty                      force the human view (default when stdout is a tty)
@@ -102,7 +103,19 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
-    var parsed = try parseArgs(args, err_out);
+    // A provider config is loaded before the arguments are parsed: the
+    // config can introduce preset names the binary never heard of, and
+    // those names have to be accepted as plain arguments.
+    var cfg: config.Config = .{};
+    if (configPathIn(args)) |path| {
+        cfg = config.load(init.io, arena, path) catch |err| {
+            err_out.flush() catch {};
+            std.debug.print("spinip: reading {s} failed: {s}\n", .{ path, @errorName(err) });
+            std.process.exit(2);
+        };
+    }
+
+    var parsed = try parseArgs(args, err_out, cfg);
     if (!parsed.ok) {
         // std.process.exit skips defers, and the reason lives in the stderr
         // buffer — without this flush every parse error exits silently.
@@ -124,7 +137,6 @@ pub fn main(init: std.process.Init) !void {
     const lite = parsed.lite;
     const prefer = parsed.prefer;
     const verbosity = parsed.verbosity;
-    const config = parsed.config;
     const concurrency = parsed.concurrency;
     // The lite cap is one number threaded everywhere a download happens, so
     // candidates and baselines always share one measurement mode.
@@ -153,13 +165,14 @@ pub fn main(init: std.process.Init) !void {
             try emitter.done();
         },
         .info => {
-            const targets = targetsFor(arena, parsed.presetSlice());
+            const targets = targetsFor(arena, parsed.presetSlice(), cfg);
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
 
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = cache.nowSeconds(init.io) };
-            for (targets) |def| {
+            for (targets) |target| {
+                const def = target.def;
                 var replayed = false;
                 if (home_dir) |hd| {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
@@ -199,7 +212,12 @@ pub fn main(init: std.process.Init) !void {
             }
             try emitter.done();
         },
-        .service => try service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out),
+        .service => {
+            service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out) catch |err| {
+                std.debug.print("spinip: {s}\n", .{service.explain(err)});
+                std.process.exit(1);
+            };
+        },
         .site => {
             for (sites.all) |site| {
                 try out.print("{s:<12} {s:<26} {s:<44} {s}\n", .{ site.name, site.host, site.path, site.what });
@@ -444,12 +462,8 @@ pub fn main(init: std.process.Init) !void {
             try emitter.done();
         },
         .apply, .check => {
-            if (config != null) {
-                std.debug.print("spinip: --config arrives with Milestone 3; use --preset meanwhile\n", .{});
-                std.process.exit(1);
-            }
 
-            const targets = targetsFor(arena, parsed.presetSlice());
+            const targets = targetsFor(arena, parsed.presetSlice(), cfg);
 
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
@@ -473,12 +487,19 @@ pub fn main(init: std.process.Init) !void {
             // between instant replay, a walk over the known-good IPs, or a
             // full rescan. --force skips the cache entirely. Each preset is
             // emitted the moment it settles — streaming, not batched.
-            for (targets) |def| {
+            for (targets) |target| {
+                const def = target.def;
                 const before = sections.items.len;
                 // Lite measurements get their own cache key: a 64 KiB burst
                 // rate and a two-second window rate are different truths
                 // about the same edge, and neither should overwrite the other.
-                const key_suffix: []const u8 = if (lite) "@lite" else "";
+                // A config's candidates get their own too — they are not the
+                // addresses the range sampler would have drawn, so a cached
+                // ranking of those is a ranking of something else.
+                var key_suffix: []const u8 = if (lite) "@lite" else "";
+                if (target.ips) |given| {
+                    key_suffix = try std.fmt.allocPrint(arena, "{s}@cfg{x:0>8}", .{ key_suffix, fingerprint(target.def.host, given) });
+                }
                 var entry: ?cache.Entry = null;
                 if (use_cache and !force) {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}{s}", .{ def.name, key_suffix });
@@ -492,7 +513,7 @@ pub fn main(init: std.process.Init) !void {
                         continue;
                     }
                 }
-                if (scanPreset(init, arena, def, concurrency, probe_out, max_body)) |scan| {
+                if (scanPreset(init, arena, def, target.ips, concurrency, probe_out, max_body)) |scan| {
                     const key = try std.fmt.allocPrint(arena, "preset:{s}{s}", .{ def.name, key_suffix });
                     const baseline = measureBaseline(init, arena, def.host, probe_out, max_body);
                     if (!no_cache) saveScan(init, arena, key, scan.results, baseline.result, &.{});
@@ -568,19 +589,53 @@ const Scan = struct { probed: usize, results: []prober.Result };
 
 /// The presets a run covers: the named ones in table order, or the whole
 /// table. Names are validated at parse time.
-fn targetsFor(arena: std.mem.Allocator, names: []const []const u8) []const *const cidr.Preset {
+/// One thing a run measures: a preset, and the candidates it measures.
+/// A config file can replace a preset's sampled ranges with a fixed list —
+/// the same IPs every time, which is what makes a run repeatable.
+const Target = struct {
+    def: *const cidr.Preset,
+    ips: ?[]const [4]u8 = null,
+};
+
+fn targetsFor(arena: std.mem.Allocator, names: []const []const u8, cfg: config.Config) []const Target {
     if (names.len == 0) {
-        const all = arena.alloc(*const cidr.Preset, cidr.presets.len) catch @panic("oom");
-        for (&cidr.presets, all) |*pr, *slot| slot.* = pr;
+        const all = arena.alloc(Target, cidr.presets.len) catch @panic("oom");
+        for (&cidr.presets, all) |*pr, *slot| {
+            slot.* = .{ .def = pr, .ips = if (cfg.find(pr.name)) |e| e.ips else null };
+        }
         return all;
     }
-    var out: std.ArrayList(*const cidr.Preset) = .empty;
-    for (&cidr.presets) |*pr| {
-        for (names) |nm| {
-            if (std.mem.eql(u8, pr.name, nm)) {
-                out.append(arena, pr) catch @panic("oom");
-                break;
+    var out: std.ArrayList(Target) = .empty;
+    for (names) |nm| {
+        const entry = cfg.find(nm);
+        if (cidr.findPreset(nm)) |pr| {
+            // A config may name a different host for a known preset, so the
+            // copy is made when the host differs, not always.
+            if (entry) |e| {
+                if (e.host) |h| {
+                    const copy = arena.create(cidr.Preset) catch @panic("oom");
+                    copy.* = pr.*;
+                    copy.host = h;
+                    out.append(arena, .{ .def = copy, .ips = e.ips }) catch @panic("oom");
+                } else {
+                    out.append(arena, .{ .def = pr, .ips = e.ips }) catch @panic("oom");
+                }
+            } else {
+                out.append(arena, .{ .def = pr }) catch @panic("oom");
             }
+            continue;
+        }
+        // A preset the binary does not know: the config gave it a host and
+        // its candidates, so it is measured like any other.
+        if (entry) |e| {
+            const pr = arena.create(cidr.Preset) catch @panic("oom");
+            pr.* = .{
+                .name = e.name,
+                .group = "cdn",
+                .host = e.host orelse "",
+                .cidrs = &.{},
+            };
+            out.append(arena, .{ .def = pr, .ips = e.ips }) catch @panic("oom");
         }
     }
     return out.items;
@@ -591,8 +646,9 @@ const Positional = enum { preset, group, site, domain, invalid };
 /// Bare arguments are either known preset names or domains (anything with a
 /// dot after scheme/path stripping). Preset names never contain a dot, so
 /// the split is unambiguous.
-fn classifyPositional(arg: []const u8) Positional {
+fn classifyPositional(arg: []const u8, cfg: config.Config) Positional {
     if (cidr.findPreset(arg) != null) return .preset;
+    if (cfg.find(arg) != null) return .preset;
     if (cidr.isGroup(arg)) return .group;
     if (sites.find(arg) != null) return .site;
     if (std.mem.indexOfScalar(u8, stripToDomain(arg), '.') != null) return .domain;
@@ -691,7 +747,7 @@ const Parsed = struct {
 
 /// `spinip` with no verb is `info`: an instant read of the current data.
 /// Probing is `check`, writing hosts is `apply` — both explicit.
-fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
+fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !Parsed {
     var p: Parsed = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -725,9 +781,13 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
                 if (!cidr.expandGroup(v, &p.presets, &p.n_presets))
                     return missing(errors, &p, "group '{s}' has no presets yet\n", .{v});
             } else {
-                const def = cidr.findPreset(v) orelse
+                if (cidr.findPreset(v)) |def| {
+                    addPreset(&p.presets, &p.n_presets, def.name);
+                } else if (cfg.find(v) != null) {
+                    addPreset(&p.presets, &p.n_presets, v);
+                } else {
                     return missing(errors, &p, "unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd | github | gh, or a group: cdn | code | cloud)\n", .{v});
-                addPreset(&p.presets, &p.n_presets, def.name);
+                }
             }
         } else if (is(arg, "--config")) {
             p.config = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --config\n", .{});
@@ -779,9 +839,9 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
             p.ok = false;
             return p;
         } else if (p.n_domains < p.domains.len) {
-            switch (classifyPositional(arg)) {
+            switch (classifyPositional(arg, cfg)) {
                 // Preset names read as plain arguments: `spinip check cloudflare`.
-                .preset => addPreset(&p.presets, &p.n_presets, cidr.findPreset(arg).?.name),
+                .preset => addPreset(&p.presets, &p.n_presets, if (cidr.findPreset(arg)) |pr| pr.name else arg),
                 .group => {
                     if (!cidr.expandGroup(arg, &p.presets, &p.n_presets))
                         return missing(errors, &p, "group '{s}' has no presets yet\n", .{arg});
@@ -826,6 +886,17 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer) !Parsed {
     if (p.prefer != null and p.n_domains == 0)
         return missing(errors, &p, "--prefer applies to domain tests, e.g. `spinip test cdn.jsdelivr.net --prefer cloudflare`\n", .{});
     return p;
+}
+
+/// The path given to --config, found before the arguments are parsed: the
+/// config can introduce preset names, and those names have to be accepted
+/// as plain arguments.
+fn configPathIn(args: []const []const u8) ?[]const u8 {
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) return args[i + 1];
+    }
+    return null;
 }
 
 fn missing(errors: *Io.Writer, p: *Parsed, comptime fmt: []const u8, args: anytype) !Parsed {
@@ -913,12 +984,27 @@ fn membershipWorker(sh: *MembershipShared, idx: usize) void {
     sh.slots[idx] = if (serves) true else if (refused) false else null;
 }
 
-fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, concurrency: u16, out: *Io.Writer, max_body: u64) !Scan {
-    var seed: [8]u8 = undefined;
-    init.io.random(&seed);
-    var rng = cidr.Rng.seed(seed);
-    const cidrs = try cidr.parseAll(arena, def.cidrs);
-    const ips = try cidr.sample(arena, cidrs, &rng);
+/// A short digest of what a run measures: the host and the candidate
+/// list. It keeps two different measurements of the same preset name from
+/// sharing one cache entry.
+fn fingerprint(host: []const u8, ips: []const [4]u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(host);
+    for (ips) |ip| h.update(&ip);
+    return h.final();
+}
+
+fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, static_ips: ?[]const [4]u8, concurrency: u16, out: *Io.Writer, max_body: u64) !Scan {
+    // A config's candidates are used as given — the same addresses, in the
+    // same order, every run. Otherwise the preset's published ranges are
+    // sampled.
+    const ips: []const [4]u8 = if (static_ips) |given| given else blk: {
+        var seed: [8]u8 = undefined;
+        init.io.random(&seed);
+        var rng = cidr.Rng.seed(seed);
+        const cidrs = try cidr.parseAll(arena, def.cidrs);
+        break :blk try cidr.sample(arena, cidrs, &rng);
+    };
     const results = try prober.run(init.io, arena, ips, def.host, "/", def.concurrency orelse concurrency, out, max_body, null);
     return .{ .probed = ips.len, .results = results };
 }
@@ -1770,14 +1856,14 @@ test "version is semver-shaped" {
 }
 
 test "bare arguments classify into presets and domains" {
-    try std.testing.expectEqual(Positional.preset, classifyPositional("cloudflare"));
-    try std.testing.expectEqual(Positional.preset, classifyPositional("cf"));
+    try std.testing.expectEqual(Positional.preset, classifyPositional("cloudflare", .{}));
+    try std.testing.expectEqual(Positional.preset, classifyPositional("cf", .{}));
     try std.testing.expectEqualStrings("cloudflare", cidr.findPreset("cf").?.name);
-    try std.testing.expectEqual(Positional.domain, classifyPositional("github.com"));
-    try std.testing.expectEqual(Positional.domain, classifyPositional("https://github.com/edwinjhlee/ai"));
-    try std.testing.expectEqual(Positional.domain, classifyPositional("http://bunny.net/"));
-    try std.testing.expectEqual(Positional.site, classifyPositional("jsdelivr"));
-    try std.testing.expectEqual(Positional.invalid, classifyPositional("run"));
+    try std.testing.expectEqual(Positional.domain, classifyPositional("github.com", .{}));
+    try std.testing.expectEqual(Positional.domain, classifyPositional("https://github.com/edwinjhlee/ai", .{}));
+    try std.testing.expectEqual(Positional.domain, classifyPositional("http://bunny.net/", .{}));
+    try std.testing.expectEqual(Positional.site, classifyPositional("jsdelivr", .{}));
+    try std.testing.expectEqual(Positional.invalid, classifyPositional("run", .{}));
     try std.testing.expectEqualStrings("github.com", stripToDomain("github.com/org"));
     try std.testing.expectEqualStrings("github.com", stripToDomain("https://github.com/edwinjhlee"));
 }
@@ -1840,15 +1926,19 @@ test "test takes a URL, a site name, and site lists the library" {
 }
 
 fn parseOk(args: []const []const u8) !Parsed {
+    return parseOkCfg(args, .{});
+}
+
+fn parseOkCfg(args: []const []const u8, cfg: config.Config) !Parsed {
     var discard_buf: [256]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
-    return parseArgs(args, &discarding.writer);
+    return parseArgs(args, &discarding.writer, cfg);
 }
 
 fn parseReject(allocator: std.mem.Allocator, args: []const []const u8, needle: []const u8) !void {
     var buf: std.Io.Writer.Allocating = .init(allocator);
     defer buf.deinit();
-    const p = try parseArgs(args, &buf.writer);
+    const p = try parseArgs(args, &buf.writer, .{});
     try std.testing.expect(!p.ok);
     try std.testing.expect(std.mem.indexOf(u8, buf.written(), needle) != null);
 }
