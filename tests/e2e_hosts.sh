@@ -146,5 +146,18 @@ run host --tsv >/dev/null
 grep -q "outcome: none" "$TMP/out" || grep -q "outcome: none" "$TMP/out"
 check $? "host reports nothing pinned"
 
+# ------------------------------------------------------- the deadline holds
+
+# An address that answers nobody must not hang the scan: every candidate
+# is bounded by a deadline, so a black hole costs a deadline, not a scan.
+cat >"$TMP/dead.json" <<'JSON'
+{"presets": {"cloudflare": ["203.0.113.1"]}}
+JSON
+started="$(date +%s)"
+run --config "$TMP/dead.json" check cloudflare --tsv >/dev/null 2>&1
+ended="$(date +%s)"
+elapsed=$((ended - started))
+check "$([ "$elapsed" -lt 30 ] && echo 0 || echo 1)" "a dead candidate is bounded by its deadline (${elapsed}s)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
