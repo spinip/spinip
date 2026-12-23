@@ -129,6 +129,7 @@ pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     if (!is_windows) return error.SocketFailed;
     ensureWinsock();
 
+    const started = std.time.milliTimestamp();
     const s = ws2_32.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == SOCKET_ERROR) {
         std.debug.print("DBG socket() failed: {d}\n", .{lastError()});
@@ -161,7 +162,7 @@ pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     var tv = Timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast(timeout_ms % 1000) };
     const ready = ws2_32.select(0, null, &writefds, null, &tv);
     if (ready == 0) {
-        std.debug.print("DBG select timed out after {d} ms (tv={{{d},{d}}})\n", .{ timeout_ms, tv.sec, tv.usec });
+        std.debug.print("DBG select timed out after {d} ms (tv={{{d},{d}}}) elapsed={d} ms\n", .{ timeout_ms, tv.sec, tv.usec, std.time.milliTimestamp() - started });
         return error.Timeout;
     }
     if (ready == SOCKET_ERROR) {
