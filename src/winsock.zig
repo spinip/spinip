@@ -40,16 +40,16 @@ const SockaddrIn = extern struct {
     zero: [8]u8,
 };
 
-const FdSet = extern struct {
-    count: u32,
-    sockets: [64]usize,
+const WsaPollFd = extern struct {
+    fd: usize,
+    events: i16,
+    revents: i16,
 };
 
-const Timeval = extern struct {
-    sec: i32,
-    /// Milliseconds on Windows, not microseconds.
-    usec: i32,
-};
+const POLLWRNORM: i16 = 0x0010;
+const POLLERR: i16 = 0x0001;
+const POLLHUP: i16 = 0x0002;
+const POLLNVAL: i16 = 0x0004;
 
 const ws2_32 = struct {
     extern "ws2_32" fn WSAStartup(version: u16, data: *anyopaque) i32;
@@ -63,7 +63,9 @@ const ws2_32 = struct {
     extern "ws2_32" fn setsockopt(s: usize, level: i32, name: i32, value: ?*anyopaque, len: i32) i32;
     extern "ws2_32" fn getsockopt(s: usize, level: i32, name: i32, value: ?*anyopaque, len: ?*i32) i32;
     extern "ws2_32" fn ioctlsocket(s: usize, cmd: u32, arg: *u32) i32;
-    extern "ws2_32" fn select(nfds: i32, readfds: ?*FdSet, writefds: ?*FdSet, exceptfds: ?*FdSet, timeout: ?*Timeval) i32;
+    /// WSAPoll's timeout is in milliseconds, plain and unambiguous —
+    /// select's timeval is not.
+    extern "ws2_32" fn WSAPoll(fds: [*]WsaPollFd, nfds: u32, timeout: i32) i32;
     extern "ws2_32" fn recv(s: usize, buf: [*]u8, len: i32, flags: i32) i32;
     extern "ws2_32" fn send(s: usize, buf: [*]const u8, len: i32, flags: i32) i32;
 };
@@ -157,18 +159,19 @@ pub fn connect(io: Io, ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
         }
     }
 
-    var writefds = FdSet{ .count = 1, .sockets = @splat(0) };
-    writefds.sockets[0] = s;
-    var tv = Timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast(timeout_ms % 1000) };
-    const ready = ws2_32.select(0, null, &writefds, null, &tv);
+    var pollfds = [_]WsaPollFd{.{ .fd = s, .events = POLLWRNORM, .revents = 0 }};
+    const ready = ws2_32.WSAPoll(&pollfds, 1, @intCast(timeout_ms));
     if (ready == 0) {
         const elapsed = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - started, std.time.ns_per_ms);
-        std.debug.print("DBG select timed out after {d} ms (tv={{{d},{d}}}) elapsed={d} ms\n", .{ timeout_ms, tv.sec, tv.usec, elapsed });
+        std.debug.print("DBG poll timed out after {d} ms elapsed={d} ms\n", .{ timeout_ms, elapsed });
         return error.Timeout;
     }
     if (ready == SOCKET_ERROR) {
-        std.debug.print("DBG select failed: {d}\n", .{lastError()});
+        std.debug.print("DBG poll failed: {d}\n", .{lastError()});
         return error.SocketFailed;
+    }
+    if (pollfds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
+        // The connect failed; SO_ERROR carries the reason.
     }
 
     var so_error: i32 = 0;
@@ -353,8 +356,8 @@ test "the timeout helpers agree with Winsock's numbering" {
     try testing.expectEqual(@as(i32, 0x1007), SO_ERROR);
 }
 
-test "the fd_set the select call gets has the layout Winsock expects" {
-    try testing.expectEqual(@as(usize, 4), @offsetOf(FdSet, "sockets"));
-    try testing.expectEqual(@as(usize, 64), FdSet.sockets.len);
+test "the pollfd has the layout Winsock expects" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(usize));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(WsaPollFd, "events"));
+    try testing.expectEqual(@as(usize, 2), @sizeOf(i16));
 }
