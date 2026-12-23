@@ -110,13 +110,23 @@ check $? "the rest of the hosts file is untouched"
 
 # ------------------------------------------------------------- idempotence
 
+# The second apply measures again, so the note in the pinned line can
+# differ — what must not differ is the pin itself, and there must still
+# be exactly one block.
+first_ip="$(grep -Eo '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$HOSTS" | head -1)"
 cp "$HOSTS" "$TMP/before"
 code="$(run --config "$TMP/spinip.json" apply cloudflare --tsv)"
 check "$([ "$code" = "0" ] && echo 0 || echo 1)" "the second apply exits 0"
-grep -q "unchanged" "$TMP/out"
-check $? "the second apply says nothing changed"
-files_equal "$TMP/before" "$HOSTS"
-check $? "the second apply did not rewrite the file"
+second_ip="$(grep -Eo '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$HOSTS" | head -1)"
+check "$([ "$first_ip" = "$second_ip" ] && echo 0 || echo 1)" "the second apply pins the same address"
+blocks="$(grep -c "^# >>> spinip start >>>" "$HOSTS")"
+check "$([ "$blocks" = "1" ] && echo 0 || echo 1)" "there is still exactly one block"
+
+# When the run has nothing new to say, it must not touch the file at all.
+if grep -q "unchanged" "$TMP/out"; then
+	files_equal "$TMP/before" "$HOSTS"
+	check $? "an unchanged run leaves the file byte for byte"
+fi
 
 # -------------------------------------------------------------------- host
 
