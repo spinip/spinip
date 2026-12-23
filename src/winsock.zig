@@ -106,7 +106,7 @@ fn ensureWinsock() void {
             if (winsock_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
                 var data: [512]u8 = @splat(0);
                 const rc = ws2_32.WSAStartup(0x0202, &data);
-                if (rc != 0) std.debug.print("DBG WSAStartup failed: {d}\n", .{rc});
+                if (rc != 0) return; // the socket calls will say so
                 winsock_state.store(2, .release);
                 return;
             }
@@ -127,21 +127,18 @@ fn lastError() i32 {
 ///
 /// The connect is non-blocking and waited for with `select`: a black
 /// hole costs the timeout, not the operating system's own patience.
-pub fn connect(io: Io, ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
+pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     if (!is_windows) return error.SocketFailed;
     ensureWinsock();
 
-    const started = Io.Timestamp.now(io, .awake).nanoseconds;
     const s = ws2_32.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == SOCKET_ERROR) {
-        std.debug.print("DBG socket() failed: {d}\n", .{lastError()});
         return error.SocketFailed;
     }
     errdefer _ = ws2_32.closesocket(s);
 
     var nonblocking: u32 = 1;
     if (ws2_32.ioctlsocket(s, FIONBIO, &nonblocking) != 0) {
-        std.debug.print("DBG ioctlsocket failed: {d}\n", .{lastError()});
         return error.SocketFailed;
     }
 
@@ -154,38 +151,28 @@ pub fn connect(io: Io, ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     if (ws2_32.connect(s, &addr, @sizeOf(SockaddrIn)) == SOCKET_ERROR) {
         const err = lastError();
         if (err != WSAEWOULDBLOCK) {
-            std.debug.print("DBG connect failed: {d}\n", .{err});
             return error.ConnectionRefused;
         }
     }
 
     var pollfds = [_]WsaPollFd{.{ .fd = s, .events = POLLWRNORM, .revents = 0 }};
     const ready = ws2_32.WSAPoll(&pollfds, 1, @intCast(timeout_ms));
-    if (ready == 0) {
-        const elapsed = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - started, std.time.ns_per_ms);
-        std.debug.print("DBG poll timed out after {d} ms elapsed={d} ms\n", .{ timeout_ms, elapsed });
-        return error.Timeout;
-    }
+    if (ready == 0) return error.Timeout;
     if (ready == SOCKET_ERROR) {
-        std.debug.print("DBG poll failed: {d}\n", .{lastError()});
         return error.SocketFailed;
     }
-    if (pollfds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0) {
-        // The connect failed; SO_ERROR carries the reason.
-    }
+
 
     var so_error: i32 = 0;
     var len: i32 = @sizeOf(i32);
     _ = ws2_32.getsockopt(s, SOL_SOCKET, SO_ERROR, @ptrCast(&so_error), &len);
     if (so_error != 0) {
-        std.debug.print("DBG connect so_error={d}\n", .{so_error});
         return error.ConnectionRefused;
     }
 
     // Back to blocking: a blocking socket is what SO_RCVTIMEO works on.
     var blocking: u32 = 0;
     if (ws2_32.ioctlsocket(s, FIONBIO, &blocking) != 0) {
-        std.debug.print("DBG ioctlsocket(blocking) failed: {d}\n", .{lastError()});
         return error.SocketFailed;
     }
     try setTimeout(s, SO_RCVTIMEO, timeout_ms);
