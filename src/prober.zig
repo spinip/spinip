@@ -60,9 +60,12 @@ fn connectTcp(io: Io, ip: [4]u8, timeout_ns: u64) net.IpAddress.ConnectError!net
         // into it long after this function has returned.
         const slot = std.heap.page_allocator.create(ConnectSlot) catch return error.SystemResources;
         slot.* = .{};
+        std.debug.print("DBG connect start\n", .{});
         deadline.run(io, &slot.base, timeout_ns, connectTask, .{ io, slot, ip }) catch {
+            std.debug.print("DBG connect timed out\n", .{});
             return error.Timeout;
         };
+        std.debug.print("DBG connect done\n", .{});
         defer std.heap.page_allocator.destroy(slot);
         if (slot.err) |e| return e;
         return slot.stream.?;
@@ -89,7 +92,9 @@ const ConnectSlot = struct {
 };
 
 fn connectTask(io: Io, slot: *ConnectSlot, ip: [4]u8) void {
+    std.debug.print("DBG connectTask start\n", .{});
     slot.stream = connectRaw(io, ip) catch |err| {
+        std.debug.print("DBG connectTask err={s}\n", .{@errorName(err)});
         slot.err = err;
         slot.base.finish();
         return;
@@ -254,9 +259,12 @@ fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Ha
         // into it long after this function has returned.
         const slot = std.heap.page_allocator.create(TlsSlot) catch return error.OutOfMemory;
         slot.* = .{};
+        std.debug.print("DBG tls start\n", .{});
         deadline.run(io, &slot.base, tls_connect_timeout_ns, tlsTask, .{ io, slot, ip, host }) catch {
+            std.debug.print("DBG tls timed out\n", .{});
             return error.Timeout;
         };
+        std.debug.print("DBG tls done\n", .{});
         defer std.heap.page_allocator.destroy(slot);
         if (slot.err) |e| return e;
         return slot.hs.?;
@@ -271,11 +279,14 @@ const TlsSlot = struct {
 };
 
 fn tlsTask(io: Io, slot: *TlsSlot, ip: [4]u8, host: []const u8) void {
+    std.debug.print("DBG tlsTask start\n", .{});
     slot.hs = tlsConnectInner(io, std.heap.page_allocator, ip, host, true) catch |err| {
+        std.debug.print("DBG tlsTask err={s}\n", .{@errorName(err)});
         slot.err = err;
         slot.base.finish();
         return;
     };
+    std.debug.print("DBG tlsTask done\n", .{});
     slot.base.finish();
 }
 
