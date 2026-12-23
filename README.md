@@ -222,6 +222,56 @@ Candidates flow through a measurement funnel, so slow or dead nodes never waste 
 
 Probes run in a bounded thread pool (default concurrency 128 — friendly to home-router NAT tables), each worker on its own arena allocator. Providers that publish scattered single hosts instead of anycast ranges (Bunny, Gcore) probe at a lower fixed width: a 128-wide SYN burst to such ranges gets dropped wholesale by NATs and rate filters.
 
+### Every candidate has a deadline
+
+A dead candidate costs its deadline and nothing more — the scan always
+finishes.
+
+On macOS and Linux the socket operations carry their own deadlines. On
+Windows they cannot: Zig's `Io` talks to `\Device\Afd` directly there and
+issues overlapped I/O, and its timed-read path is unimplemented — while a
+socket-level timeout (`SO_RCVTIMEO`) only exists on the *blocking* Winsock
+API. So on Windows spinip speaks Winsock itself ([`src/winsock.zig`](src/winsock.zig)):
+a blocking socket, a connect bounded by `WSAPoll`, and a receive timeout
+re-armed with the time left before every read.
+
+## Tests
+
+Three layers, each one saying something the others cannot:
+
+| layer | what it checks | how to run it |
+|---|---|---|
+| **unit** | the pieces — the argv a privileged step runs, the config parser, the hosts block (CRLF, a file that ends without a newline, idempotence) | `zig build test` |
+| **contract** | what the CLI exits with and prints, offline, the same file on every platform | `SPINIP=./zig-out/bin/spinip bash tests/cli_contract.sh` |
+| **end to end** | a real measurement, a real hosts file, a real scheduled job | `bash tests/e2e_hosts.sh` · `bash tests/e2e_service.sh` |
+
+The end-to-end layer writes to the real hosts file and installs a real
+scheduled job, so run it where that is safe: a CI runner, or a container.
+It backs the file up and restores it on the way out, whatever happens.
+
+The end-to-end suite needs a candidate list it can count on — the wide SYN
+burst a range scan sends gets dropped by NATs and rate filters, which is
+how a test ends up measuring the network instead of the tool. `--config`
+([above](#your-own-candidates)) names the addresses, so the run is the
+same every time.
+
+### What the matrix covers
+
+`.github/workflows/ci.yml` runs the unit and contract layers on Ubuntu,
+macOS and Windows, and the end-to-end layer per platform, because the
+scheduler is per platform:
+
+| job | what runs |
+|---|---|
+| `test` | unit + contract on ubuntu / macos / windows |
+| `e2e-linux` | the hosts file (with sudo) and the systemd timer |
+| `e2e-macos` | the launchd daemon |
+| `e2e-windows` | the hosts file (as an administrator) and the scheduled task |
+| `container-smoke` | the Linux binary in a container, the whole hosts path |
+
+A release is cut from a commit whose run is green; the release workflow
+re-runs the same gate.
+
 ## Build from source
 
 Requires [Zig](https://ziglang.org/download/) 0.17.1.
