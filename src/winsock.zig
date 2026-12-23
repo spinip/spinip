@@ -88,14 +88,31 @@ const WSAEINVAL = 10022;
 
 /// Winsock has to be started before any socket exists. The Io does not use
 /// it, so nothing else does it either.
-var winsock_started = std.atomic.Value(bool).init(false);
+///
+/// The scan connects dozens of candidates at once, so the start has to be
+/// exactly-once: the flag goes up after the call, not before it — a
+/// thread that saw "started" while Winsock was still coming up would find
+/// every socket call answering WSAENOTINITIALISED.
+var winsock_state = std.atomic.Value(u32).init(0);
 
 fn ensureWinsock() void {
     if (!is_windows) return;
-    // WSAStartup is reference counted, so a race here costs nothing.
-    if (winsock_started.swap(true, .acq_rel)) return;
-    var data: [512]u8 = @splat(0);
-    _ = ws2_32.WSAStartup(0x0202, &data);
+    while (true) {
+        const state = winsock_state.load(.acquire);
+        if (state == 2) return;
+        if (state == 0) {
+            if (winsock_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+                var data: [512]u8 = @splat(0);
+                const rc = ws2_32.WSAStartup(0x0202, &data);
+                if (rc != 0) std.debug.print("DBG WSAStartup failed: {d}\n", .{rc});
+                winsock_state.store(2, .release);
+                return;
+            }
+            continue;
+        }
+        // Another thread is starting it; wait for the flag.
+        std.Thread.yield() catch {};
+    }
 }
 
 fn lastError() i32 {
