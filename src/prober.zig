@@ -188,15 +188,34 @@ fn tcpWorker(shared: *TcpShared) void {
     while (true) {
         const i = shared.next.fetchAdd(1, .monotonic);
         if (i >= shared.ips.len) return;
-        const t0 = Io.Timestamp.now(shared.io, .awake);
-        const stream = connectTcp(shared.io, shared.ips[i], tcp_connect_timeout_ns) catch {
+        shared.results[i] = probeRtt(shared.io, shared.ips[i], tcp_connect_timeout_ns) catch {
             shared.results[i] = null;
             continue;
         };
-        const t1 = Io.Timestamp.now(shared.io, .awake);
-        stream.close(shared.io);
-        shared.results[i] = elapsedMs(t0, t1);
     }
+}
+
+/// The L1 measurement: connect, time it, close it. On Windows the whole
+/// thing happens in a thread of its own — the connect has no timeout
+/// there, so the deadline is the thread's.
+fn probeRtt(io: Io, ip: [4]u8, timeout_ns: u64) net.IpAddress.ConnectError!f64 {
+    if (comptime builtin.os.tag == .windows) {
+        // The slot lives on the heap: an abandoned thread may still write
+        // into it long after this function has returned.
+        const slot = std.heap.page_allocator.create(ConnectSlot) catch return error.SystemResources;
+        slot.* = .{};
+        runProbe(io, &slot.base, timeout_ns, connectTask, .{ io, slot, ip }) catch {
+            return error.Timeout;
+        };
+        defer std.heap.page_allocator.destroy(slot);
+        if (slot.err) |e| return e;
+        return slot.rtt_ms;
+    }
+    const t0 = Io.Timestamp.now(io, .awake);
+    const stream = try connectTcp(io, ip, timeout_ns);
+    const t1 = Io.Timestamp.now(io, .awake);
+    stream.close(io);
+    return elapsedMs(t0, t1);
 }
 
 pub const L1 = struct { ip: [4]u8, rtt_ms: f64 };
