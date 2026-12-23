@@ -4,6 +4,7 @@ const Io = std.Io;
 const net = Io.net;
 const tls = std.crypto.tls;
 const posix = std.posix;
+const winsock = @import("winsock.zig");
 
 // Probe funnel: L1 TCP reachability prunes dead nodes cheaply, L2 does a real
 // TLS/SNI handshake to measure what users actually wait for, L3 downloads
@@ -135,6 +136,18 @@ fn tcpWorker(shared: *TcpShared) void {
         const i = shared.next.fetchAdd(1, .monotonic);
         if (i >= shared.ips.len) return;
         const t0 = Io.Timestamp.now(shared.io, .awake);
+        if (comptime winsock.is_windows) {
+            // Windows: the connect carries its own deadline (a select on a
+            // non-blocking socket), so a black hole costs the budget.
+            const socket = winsock.connect(shared.ips[i], 443, @intCast(tcp_connect_timeout_ns / std.time.ns_per_ms)) catch {
+                shared.results[i] = null;
+                continue;
+            };
+            const t1 = Io.Timestamp.now(shared.io, .awake);
+            winsock.close(socket);
+            shared.results[i] = elapsedMs(t0, t1);
+            continue;
+        }
         const stream = connectTcp(shared.io, shared.ips[i], tcp_connect_timeout_ns) catch {
             shared.results[i] = null;
             continue;
@@ -182,14 +195,26 @@ fn l1Less(_: void, a: L1, b: L1) bool {
 // ---------------------------------------------------------------- TLS conn
 
 const Conn = struct {
-    stream: net.Stream,
-    net_writer: net.Stream.Writer,
-    deadline_reader: DeadlineReader,
+    /// POSIX: the Io's stream. Windows: a plain Winsock socket, because
+    /// the Io has no timed socket read there and a probe without a
+    /// deadline is a probe that can hang the whole scan.
+    stream: if (winsock.is_windows) void else net.Stream,
+    socket: if (winsock.is_windows) winsock.Socket else void,
+    net_writer: if (winsock.is_windows) winsock.Writer else net.Stream.Writer,
+    deadline_reader: if (winsock.is_windows) winsock.Reader else DeadlineReader,
     client: tls.Client,
     read_buf: []u8,
     write_buf: []u8,
     app_read: []u8,
     app_write: []u8,
+
+    fn deinit(self: *Conn, io: Io) void {
+        if (comptime winsock.is_windows) {
+            winsock.close(self.socket);
+        } else {
+            self.stream.close(io);
+        }
+    }
 };
 
 const Handshook = struct { conn: *Conn, tls_ms: f64 };
@@ -202,17 +227,26 @@ fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Ha
     c.app_write = try arena.alloc(u8, 4096);
 
     const t0 = Io.Timestamp.now(io, .awake);
-    c.stream = try connectTcp(io, ip, tls_connect_timeout_ns);
-    errdefer c.stream.close(io);
-    c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
     // Handshake reads get a deadline too, so a server that accepts the TCP
     // connect but stalls the handshake cannot hang the caller.
-    c.deadline_reader = DeadlineReader.init(
-        io,
-        c.stream.socket.handle,
-        .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(tls_connect_timeout_ns) }), .clock = .awake } },
-        c.read_buf,
-    );
+    const deadline_value: Io.Timeout = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(tls_connect_timeout_ns) }), .clock = .awake } };
+    if (comptime winsock.is_windows) {
+        c.socket = try winsock.connect(ip, 443, @intCast(tls_connect_timeout_ns / std.time.ns_per_ms));
+        errdefer c.deinit(io);
+        c.net_writer = winsock.Writer.init(c.socket, io, c.write_buf);
+        c.deadline_reader = winsock.Reader.init(c.socket, io, c.read_buf);
+        c.deadline_reader.deadline = deadline_value;
+    } else {
+        c.stream = try connectTcp(io, ip, tls_connect_timeout_ns);
+        errdefer c.deinit(io);
+        c.net_writer = net.Stream.writer(c.stream, io, c.write_buf);
+        c.deadline_reader = DeadlineReader.init(
+            io,
+            c.stream.socket.handle,
+            deadline_value,
+            c.read_buf,
+        );
+    }
 
     var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
     io.random(&entropy);
@@ -233,7 +267,7 @@ fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Ha
 /// path. Returns null when the IP no longer answers in time.
 pub fn verifyProbe(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) ?f64 {
     const hs = tlsConnect(io, arena, ip, host) catch return null;
-    hs.conn.stream.close(io);
+    hs.conn.deinit(io);
     return hs.tls_ms;
 }
 
@@ -269,7 +303,7 @@ fn tlsWorker(shared: *TlsShared) void {
             shared.errors[i] = err;
             continue;
         };
-        hs.conn.stream.close(shared.io);
+        hs.conn.deinit(shared.io);
         shared.results[i] = hs.tls_ms;
     }
 }
@@ -464,7 +498,7 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, path: [
         if (max_body > 0 and body_bytes >= max_body) break;
     }
     const t_end = Io.Timestamp.now(io, .awake);
-    c.stream.close(io);
+    c.deinit(io);
 
     // The funnel passes the L2 handshake time in; a standalone call (in.tls_ms
     // == 0) falls back to the handshake this very connection just did.
@@ -525,7 +559,7 @@ pub fn httpsGet(
     total_ns: u64,
 ) ![]u8 {
     const c = (try tlsConnect(io, arena, ip, host)).conn;
-    errdefer c.stream.close(io);
+    errdefer c.deinit(io);
 
     var req_buf: [1024]u8 = undefined;
     const req = try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: {s}\r\nConnection: close\r\n\r\n", .{ path, host, accept });
@@ -554,7 +588,7 @@ pub fn httpsGet(
     }
     // Close only after the last read: a closed fd handed back to the
     // reader is a debug-build panic (EBADF) and garbage in release.
-    c.stream.close(io);
+    c.deinit(io);
     if (body.items.len == 0) return error.EmptyBody;
     return body.items;
 }
@@ -576,29 +610,29 @@ pub fn sniProbe(io: Io, arena: std.mem.Allocator, ip: [4]u8, domain: []const u8)
 
     var req_buf: [512]u8 = undefined;
     const req = std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: {s}\r\nUser-Agent: spinip (github.com/spinip/spinip)\r\nAccept: */*\r\nConnection: close\r\n\r\n", .{domain}) catch {
-        c.stream.close(io);
+        c.deinit(io);
         return null;
     };
     c.client.writer.writeAll(req) catch {
-        c.stream.close(io);
+        c.deinit(io);
         return null;
     };
     c.client.writer.flush() catch {
-        c.stream.close(io);
+        c.deinit(io);
         return null;
     };
     c.net_writer.interface.flush() catch {
-        c.stream.close(io);
+        c.deinit(io);
         return null;
     };
     c.deadline_reader.deadline = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(3 * std.time.ns_per_s) }), .clock = .awake } };
 
     var buf: [8 * 1024]u8 = undefined;
     const n = c.client.reader.readSliceShort(&buf) catch {
-        c.stream.close(io);
+        c.deinit(io);
         return null;
     };
-    c.stream.close(io);
+    c.deinit(io);
     if (n == 0) return null;
 
     const lower = arena.dupe(u8, buf[0..n]) catch return null;
