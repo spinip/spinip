@@ -63,8 +63,14 @@ fn runProbe(
     comptime task: anytype,
     args: std.meta.ArgsTuple(@TypeOf(task)),
 ) !void {
-    const thread = try std.Thread.spawn(.{ .stack_size = deadline.probe_stack_size }, task, args);
-    if (!slot.waitDone(io, budget_ns)) return error.Timeout;
+    const thread = std.Thread.spawn(.{ .stack_size = deadline.probe_stack_size }, task, args) catch |err| {
+        std.debug.print("DBG spawn err={s}\n", .{@errorName(err)});
+        return err;
+    };
+    if (!slot.waitDone(io, budget_ns)) {
+        std.debug.print("DBG probe timed out after {d} ns\n", .{budget_ns});
+        return error.Timeout;
+    }
     thread.join();
 }
 
@@ -98,10 +104,12 @@ const ConnectSlot = struct {
 
 fn connectTask(io: Io, slot: *ConnectSlot, ip: [4]u8) void {
     const stream = connectRaw(io, ip) catch |err| {
+        std.debug.print("DBG connectTask err={s}\n", .{@errorName(err)});
         slot.err = err;
         slot.base.finish();
         return;
     };
+    std.debug.print("DBG connectTask ok\n", .{});
     const t0 = Io.Timestamp.now(io, .awake);
     // The socket is closed here: nothing about it crosses the thread.
     stream.close(io);
