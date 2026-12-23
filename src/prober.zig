@@ -49,27 +49,32 @@ pub const Result = struct {
     }
 };
 
+/// Windows has no timed socket operation, so every probe step runs in a
+/// thread of its own and the caller walks away from it when the deadline
+/// passes.
+///
+/// The whole step stays in that thread — the TLS client, the socket, the
+/// request. Nothing the thread built is used after it ends; only plain
+/// values cross back.
+fn runProbe(
+    io: Io,
+    slot: *deadline.Slot,
+    budget_ns: u64,
+    comptime task: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(task)),
+) !void {
+    const thread = try std.Thread.spawn(.{ .stack_size = deadline.probe_stack_size }, task, args);
+    if (!slot.waitDone(io, budget_ns)) return error.Timeout;
+    thread.join();
+}
+
 // std.Io's POSIX connect is a `@panic("TODO")` when a timeout is set in
 // 0.17.1, so L1 uses the classic non-blocking socket + poll dance instead.
-// On Windows the Io path is used without a timeout (CI still builds).
+// Windows has no connect at all in this shape: its probe steps run in a
+// thread of their own (see runProbe).
 fn connectTcp(io: Io, ip: [4]u8, timeout_ns: u64) net.IpAddress.ConnectError!net.Stream {
-    if (comptime builtin.os.tag == .windows) {
-        // Windows has no timed connect either, so the connect runs as an
-        // async task a watchdog cancels at the deadline.
-        // The slot lives on the heap: an abandoned thread may still write
-        // into it long after this function has returned.
-        const slot = std.heap.page_allocator.create(ConnectSlot) catch return error.SystemResources;
-        slot.* = .{};
-        std.debug.print("DBG connect start\n", .{});
-        deadline.run(io, &slot.base, timeout_ns, connectTask, .{ io, slot, ip }) catch {
-            std.debug.print("DBG connect timed out\n", .{});
-            return error.Timeout;
-        };
-        std.debug.print("DBG connect done\n", .{});
-        defer std.heap.page_allocator.destroy(slot);
-        if (slot.err) |e| return e;
-        return slot.stream.?;
-    }
+    if (comptime builtin.os.tag == .windows) return error.Unexpected;
+    _ = io;
     const timeout_ms: i32 = @intCast(@min(timeout_ns / std.time.ns_per_ms, std.math.maxInt(i32)));
     const fd = connectTcpPosix(ip, 443, timeout_ms) catch |err| switch (err) {
         error.Timeout => return error.Timeout,
@@ -87,18 +92,20 @@ fn connectRaw(io: Io, ip: [4]u8) net.IpAddress.ConnectError!net.Stream {
 
 const ConnectSlot = struct {
     base: deadline.Slot = .{},
-    stream: ?net.Stream = null,
+    rtt_ms: f64 = 0,
     err: ?net.IpAddress.ConnectError = null,
 };
 
 fn connectTask(io: Io, slot: *ConnectSlot, ip: [4]u8) void {
-    std.debug.print("DBG connectTask start\n", .{});
-    slot.stream = connectRaw(io, ip) catch |err| {
-        std.debug.print("DBG connectTask err={s}\n", .{@errorName(err)});
+    const stream = connectRaw(io, ip) catch |err| {
         slot.err = err;
         slot.base.finish();
         return;
     };
+    const t0 = Io.Timestamp.now(io, .awake);
+    // The socket is closed here: nothing about it crosses the thread.
+    stream.close(io);
+    slot.rtt_ms = elapsedMs(t0, Io.Timestamp.now(io, .awake));
     slot.base.finish();
 }
 
@@ -253,40 +260,45 @@ const Handshook = struct { conn: *Conn, tls_ms: f64 };
 /// On POSIX the socket operations carry their own deadlines. On Windows
 /// they do not, so the whole connect-and-handshake runs as an async task
 /// that a watchdog cancels when the deadline passes.
-fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Handshook {
+/// The handshake and its time.
+///
+/// On POSIX the socket operations carry their own deadlines. On Windows
+/// they do not, so the handshake runs in a thread of its own and only the
+/// time crosses back: the TLS client and its socket stay in that thread.
+fn handshakeTime(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !f64 {
     if (comptime builtin.os.tag == .windows) {
         // The slot lives on the heap: an abandoned thread may still write
         // into it long after this function has returned.
         const slot = std.heap.page_allocator.create(TlsSlot) catch return error.OutOfMemory;
         slot.* = .{};
-        std.debug.print("DBG tls start\n", .{});
-        deadline.run(io, &slot.base, tls_connect_timeout_ns, tlsTask, .{ io, slot, ip, host }) catch {
-            std.debug.print("DBG tls timed out\n", .{});
+        runProbe(io, &slot.base, tls_connect_timeout_ns, tlsProbeTask, .{ io, slot, ip, host }) catch {
             return error.Timeout;
         };
-        std.debug.print("DBG tls done\n", .{});
         defer std.heap.page_allocator.destroy(slot);
         if (slot.err) |e| return e;
-        return slot.hs.?;
+        return slot.tls_ms;
     }
-    return tlsConnectInner(io, arena, ip, host, false);
+    const hs = try tlsConnectInner(io, arena, ip, host, false);
+    const ms = hs.tls_ms;
+    hs.conn.deinit(io);
+    return ms;
 }
 
 const TlsSlot = struct {
     base: deadline.Slot = .{},
-    hs: ?Handshook = null,
+    tls_ms: f64 = 0,
     err: ?anyerror = null,
 };
 
-fn tlsTask(io: Io, slot: *TlsSlot, ip: [4]u8, host: []const u8) void {
-    std.debug.print("DBG tlsTask start\n", .{});
-    slot.hs = tlsConnectInner(io, std.heap.page_allocator, ip, host, true) catch |err| {
-        std.debug.print("DBG tlsTask err={s}\n", .{@errorName(err)});
+fn tlsProbeTask(io: Io, slot: *TlsSlot, ip: [4]u8, host: []const u8) void {
+    const hs = tlsConnectInner(io, std.heap.page_allocator, ip, host, true) catch |err| {
         slot.err = err;
         slot.base.finish();
         return;
     };
-    std.debug.print("DBG tlsTask done\n", .{});
+    slot.tls_ms = hs.tls_ms;
+    // The connection dies with the thread that made it.
+    hs.conn.deinit(io);
     slot.base.finish();
 }
 
@@ -334,9 +346,7 @@ fn tlsConnectInner(io: Io, allocator: std.mem.Allocator, ip: [4]u8, host: []cons
 /// One connect + handshake with funnel deadlines, for the health-check
 /// path. Returns null when the IP no longer answers in time.
 pub fn verifyProbe(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) ?f64 {
-    const hs = tlsConnect(io, arena, ip, host) catch return null;
-    hs.conn.deinit(io);
-    return hs.tls_ms;
+    return handshakeTime(io, arena, ip, host) catch null;
 }
 
 /// A re-tested IP still counts as "matching the cached best" while its
@@ -365,13 +375,12 @@ fn tlsWorker(shared: *TlsShared) void {
         if (i >= shared.ips.len) return;
         _ = arena_state.reset(.retain_capacity);
 
-        const hs = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch |err| {
+        const ms = handshakeTime(shared.io, arena, shared.ips[i], shared.host) catch |err| {
             shared.results[i] = null;
             shared.errors[i] = err;
             continue;
         };
-        hs.conn.stream.close(shared.io);
-        shared.results[i] = hs.tls_ms;
+        shared.results[i] = ms;
     }
 }
 
@@ -523,11 +532,43 @@ fn failedResult(ip: [4]u8) Result {
 }
 
 fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, path: []const u8, max_body: u64) !Result {
-    // tlsConnect guards the handshake with its own deadline; once the
-    // request is out the reader's deadline is re-armed to the download
-    // window, so slow handshakes on high-RTT links cannot starve the
-    // throughput measurement.
-    const hs = try tlsConnect(io, arena, in.ip, host);
+    if (comptime builtin.os.tag == .windows) {
+        // The whole request runs in a thread of its own: the TLS client
+        // and its socket stay in that thread, and only the numbers cross
+        // back.
+        const slot = std.heap.page_allocator.create(HttpSlot) catch return error.OutOfMemory;
+        slot.* = .{};
+        runProbe(io, &slot.base, http_total_ns + tls_connect_timeout_ns, httpProbeTask, .{ io, slot, arena, in, host, path, max_body }) catch {
+            return error.Timeout;
+        };
+        defer std.heap.page_allocator.destroy(slot);
+        if (slot.err) |e| return e;
+        return slot.result.?;
+    }
+    return httpProbeInner(io, arena, in, host, path, max_body);
+}
+
+const HttpSlot = struct {
+    base: deadline.Slot = .{},
+    result: ?Result = null,
+    err: ?anyerror = null,
+};
+
+fn httpProbeTask(io: Io, slot: *HttpSlot, arena: std.mem.Allocator, in: L2, host: []const u8, path: []const u8, max_body: u64) void {
+    slot.result = httpProbeInner(io, arena, in, host, path, max_body) catch |err| {
+        slot.err = err;
+        slot.base.finish();
+        return;
+    };
+    slot.base.finish();
+}
+
+/// One HTTPS GET, measured. The handshake is bounded by its own deadline;
+/// once the request is out the reader's deadline is re-armed to the
+/// download window, so slow handshakes on high-RTT links cannot starve
+/// the throughput measurement.
+fn httpProbeInner(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, path: []const u8, max_body: u64) !Result {
+    const hs = try tlsConnectInner(io, arena, in.ip, host, false);
     const c = hs.conn;
 
     const t_req = Io.Timestamp.now(io, .awake);
@@ -613,6 +654,21 @@ pub fn measureOneErr(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const 
     return httpProbe(io, arena, .{ .ip = ip, .tls_ms = 0 }, host, path, max_body);
 }
 
+const BytesSlot = struct {
+    base: deadline.Slot = .{},
+    bytes: ?[]u8 = null,
+    err: ?anyerror = null,
+};
+
+fn httpsGetTask(io: Io, slot: *BytesSlot, arena: std.mem.Allocator, ip: [4]u8, host: []const u8, path: []const u8, accept: []const u8, total_ns: u64) void {
+    slot.bytes = httpsGetInner(io, arena, ip, host, path, accept, total_ns) catch |err| {
+        slot.err = err;
+        slot.base.finish();
+        return;
+    };
+    slot.base.finish();
+}
+
 /// One HTTPS GET with a custom path and Accept header, returning the whole
 /// response body. Not part of the funnel: this is how the DoH resolver talks
 /// to public resolvers, so no metrics are taken — just bytes.
@@ -625,7 +681,29 @@ pub fn httpsGet(
     accept: []const u8,
     total_ns: u64,
 ) ![]u8 {
-    const c = (try tlsConnect(io, arena, ip, host)).conn;
+    return httpsGetInner(io, arena, ip, host, path, accept, total_ns);
+}
+
+fn httpsGetInner(
+    io: Io,
+    arena: std.mem.Allocator,
+    ip: [4]u8,
+    host: []const u8,
+    path: []const u8,
+    accept: []const u8,
+    total_ns: u64,
+) ![]u8 {
+    if (comptime builtin.os.tag == .windows) {
+        const slot = std.heap.page_allocator.create(BytesSlot) catch return error.OutOfMemory;
+        slot.* = .{};
+        runProbe(io, &slot.base, total_ns + tls_connect_timeout_ns, httpsGetTask, .{ io, slot, arena, ip, host, path, accept, total_ns }) catch {
+            return error.Timeout;
+        };
+        defer std.heap.page_allocator.destroy(slot);
+        if (slot.err) |e| return e;
+        return slot.bytes.?;
+    }
+    const c = (try tlsConnectInner(io, arena, ip, host, false)).conn;
     errdefer c.deinit(io);
 
     var req_buf: [1024]u8 = undefined;
@@ -667,7 +745,35 @@ pub fn httpsGet(
 /// CDN's own unknown-domain page), null (no answer — a dead edge says
 /// nothing about the domain).
 pub fn sniProbe(io: Io, arena: std.mem.Allocator, ip: [4]u8, domain: []const u8) ?bool {
-    const c = (tlsConnect(io, arena, ip, domain) catch |err| switch (err) {
+    if (comptime builtin.os.tag == .windows) {
+        const slot = std.heap.page_allocator.create(BoolSlot) catch return null;
+        slot.* = .{};
+        runProbe(io, &slot.base, tls_connect_timeout_ns + 3 * std.time.ns_per_s, sniProbeTask, .{ io, slot, arena, ip, domain }) catch {
+            return null;
+        };
+        defer std.heap.page_allocator.destroy(slot);
+        if (slot.err) |e| return switch (e) {
+            error.CertificateHostMismatch, error.TlsAlert => false,
+            else => null,
+        };
+        return slot.value.?;
+    }
+    return sniProbeInner(io, arena, ip, domain);
+}
+
+const BoolSlot = struct {
+    base: deadline.Slot = .{},
+    value: ?bool = null,
+    err: ?anyerror = null,
+};
+
+fn sniProbeTask(io: Io, slot: *BoolSlot, arena: std.mem.Allocator, ip: [4]u8, domain: []const u8) void {
+    slot.value = sniProbeInner(io, arena, ip, domain);
+    slot.base.finish();
+}
+
+fn sniProbeInner(io: Io, arena: std.mem.Allocator, ip: [4]u8, domain: []const u8) ?bool {
+    const c = (tlsConnectInner(io, arena, ip, domain, false) catch |err| switch (err) {
         // The handshake got as far as the certificate: the edge is alive
         // and does not host the domain. A server-side alert is the same
         // statement in one round trip (CloudFront does this).
