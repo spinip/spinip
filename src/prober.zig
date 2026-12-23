@@ -139,7 +139,7 @@ fn tcpWorker(shared: *TcpShared) void {
         if (comptime winsock.is_windows) {
             // Windows: the connect carries its own deadline (a select on a
             // non-blocking socket), so a black hole costs the budget.
-            const socket = winsock.connect(shared.ips[i], 443, @intCast(tcp_connect_timeout_ns / std.time.ns_per_ms)) catch {
+            const socket = winsock.connect(shared.io, shared.ips[i], 443, @intCast(tcp_connect_timeout_ns / std.time.ns_per_ms)) catch {
                 shared.results[i] = null;
                 continue;
             };
@@ -231,7 +231,7 @@ fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Ha
     // connect but stalls the handshake cannot hang the caller.
     const deadline_value: Io.Timeout = .{ .deadline = .{ .raw = Io.Timestamp.now(io, .awake).addDuration(.{ .nanoseconds = @intCast(tls_connect_timeout_ns) }), .clock = .awake } };
     if (comptime winsock.is_windows) {
-        c.socket = try winsock.connect(ip, 443, @intCast(tls_connect_timeout_ns / std.time.ns_per_ms));
+        c.socket = try winsock.connect(io, ip, 443, @intCast(tls_connect_timeout_ns / std.time.ns_per_ms));
         errdefer c.deinit(io);
         c.net_writer = winsock.Writer.init(c.socket, io, c.write_buf);
         c.deadline_reader = winsock.Reader.init(c.socket, io, c.read_buf);

@@ -125,11 +125,11 @@ fn lastError() i32 {
 ///
 /// The connect is non-blocking and waited for with `select`: a black
 /// hole costs the timeout, not the operating system's own patience.
-pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
+pub fn connect(io: Io, ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     if (!is_windows) return error.SocketFailed;
     ensureWinsock();
 
-    const started = std.time.milliTimestamp();
+    const started = Io.Timestamp.now(io, .awake).nanoseconds;
     const s = ws2_32.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == SOCKET_ERROR) {
         std.debug.print("DBG socket() failed: {d}\n", .{lastError()});
@@ -162,7 +162,8 @@ pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     var tv = Timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast(timeout_ms % 1000) };
     const ready = ws2_32.select(0, null, &writefds, null, &tv);
     if (ready == 0) {
-        std.debug.print("DBG select timed out after {d} ms (tv={{{d},{d}}}) elapsed={d} ms\n", .{ timeout_ms, tv.sec, tv.usec, std.time.milliTimestamp() - started });
+        const elapsed = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - started, std.time.ns_per_ms);
+        std.debug.print("DBG select timed out after {d} ms (tv={{{d},{d}}}) elapsed={d} ms\n", .{ timeout_ms, tv.sec, tv.usec, elapsed });
         return error.Timeout;
     }
     if (ready == SOCKET_ERROR) {
