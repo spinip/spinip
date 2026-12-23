@@ -17,9 +17,6 @@ pub const l2_keep = 15;
 
 const tcp_connect_timeout_ns: u64 = 800 * std.time.ns_per_ms;
 const tls_connect_timeout_ns: u64 = 3 * std.time.ns_per_s;
-/// How long a cancelled task is given to come back before the caller
-/// stops waiting for it.
-const connect_grace_ns: u64 = 5 * std.time.ns_per_s;
 const http_total_ns: u64 = 2 * std.time.ns_per_s;
 
 /// The lite-mode L3 cap: first 64 KiB via a real Range header. Whole-scan
@@ -59,17 +56,14 @@ fn connectTcp(io: Io, ip: [4]u8, timeout_ns: u64) net.IpAddress.ConnectError!net
     if (comptime builtin.os.tag == .windows) {
         // Windows has no timed connect either, so the connect runs as an
         // async task a watchdog cancels at the deadline.
-        var slot = ConnectSlot{};
-        deadline.run(
-            io,
-            deadline.timeoutIn(io, timeout_ns),
-            &slot.base,
-            connectTask,
-            .{ io, &slot, ip },
-            timeout_ns + connect_grace_ns,
-        ) catch {
+        // The slot lives on the heap: an abandoned thread may still write
+        // into it long after this function has returned.
+        const slot = std.heap.page_allocator.create(ConnectSlot) catch return error.SystemResources;
+        slot.* = .{};
+        deadline.run(io, &slot.base, timeout_ns, connectTask, .{ io, slot, ip }) catch {
             return error.Timeout;
         };
+        defer std.heap.page_allocator.destroy(slot);
         if (slot.err) |e| return e;
         return slot.stream.?;
     }
@@ -256,17 +250,14 @@ const Handshook = struct { conn: *Conn, tls_ms: f64 };
 /// that a watchdog cancels when the deadline passes.
 fn tlsConnect(io: Io, arena: std.mem.Allocator, ip: [4]u8, host: []const u8) !Handshook {
     if (comptime builtin.os.tag == .windows) {
-        var slot = TlsSlot{};
-        deadline.run(
-            io,
-            deadline.timeoutIn(io, tls_connect_timeout_ns),
-            &slot.base,
-            tlsTask,
-            .{ io, &slot, ip, host },
-            tls_connect_timeout_ns + connect_grace_ns,
-        ) catch {
+        // The slot lives on the heap: an abandoned thread may still write
+        // into it long after this function has returned.
+        const slot = std.heap.page_allocator.create(TlsSlot) catch return error.OutOfMemory;
+        slot.* = .{};
+        deadline.run(io, &slot.base, tls_connect_timeout_ns, tlsTask, .{ io, slot, ip, host }) catch {
             return error.Timeout;
         };
+        defer std.heap.page_allocator.destroy(slot);
         if (slot.err) |e| return e;
         return slot.hs.?;
     }
