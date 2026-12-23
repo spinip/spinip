@@ -298,7 +298,6 @@ fn tlsWorker(shared: *TlsShared) void {
         _ = arena_state.reset(.retain_capacity);
 
         const hs = tlsConnect(shared.io, arena, shared.ips[i], shared.host) catch |err| {
-            std.debug.print("DBG tls {s} -> {s}: {s}\n", .{ shared.host, shared.ips[i], @errorName(err) });
             shared.results[i] = null;
             shared.errors[i] = err;
             continue;
