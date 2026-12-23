@@ -293,9 +293,8 @@ scheduler is per platform:
 
 | job | what runs |
 |---|---|
-| `test` | unit + contract on ubuntu / macos / windows |
+| `test` | unit + contract on ubuntu / macos / windows — plus the launchd daemon on macOS |
 | `e2e-linux` | the hosts file (with sudo) and the systemd timer |
-| `e2e-macos` | the launchd daemon |
 | `e2e-windows` | the hosts file (as an administrator) and the scheduled task |
 | `container-smoke` | the Linux binary in a container, the whole hosts path |
 | `container-musl` | the static musl binary in Alpine — a system with no glibc at all |

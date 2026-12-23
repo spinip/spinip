@@ -44,6 +44,17 @@ jobs:
           SPINIP: ./zig-out/bin/spinip
         run: bash tests/cli_contract.sh
 
+      # launchd is the macOS scheduler, and it needs the runner's own
+      # scheduled-job API — so the end-to-end layer runs here, on the same
+      # macOS runner as the tests above. Two separate macOS jobs would
+      # compete for the same scarce pool, and one of them would lose.
+      - name: Scheduler, end to end
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SPINIP: ./zig-out/bin/spinip
+        run: bash tests/e2e_service.sh
+
   e2e-linux:
     runs-on: ubuntu-latest
     steps:
@@ -63,25 +74,6 @@ jobs:
           SPINIP: ./zig-out/bin/spinip
         run: sudo -n env "SPINIP=$SPINIP" bash tests/e2e_hosts.sh
 
-      - name: Scheduler, end to end
-        shell: bash
-        env:
-          SPINIP: ./zig-out/bin/spinip
-        run: bash tests/e2e_service.sh
-
-  e2e-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
-
-      - name: Build
-        run: zig build -Doptimize=ReleaseFast
-
-      # launchd is the macOS scheduler; the runner's sudo needs no prompt.
       - name: Scheduler, end to end
         shell: bash
         env:
