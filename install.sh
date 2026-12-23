@@ -27,7 +27,15 @@ case "$ARCH" in
   aarch64 | arm64) ARCH='aarch64' ;;
   *) err "unsupported architecture: $ARCH" ;;
 esac
-TARGET="${ARCH}-${OS}"
+
+# Linux comes in two flavours: a musl build (statically linked, needs no
+# libc at all — it runs on Alpine) and a glibc one. Try musl first, fall
+# back to gnu; on macOS there is only one.
+if [ "$OS" = 'linux' ]; then
+  CANDIDATES="${ARCH}-linux-musl ${ARCH}-linux-gnu"
+else
+  CANDIDATES="${ARCH}-${OS}"
+fi
 
 log "resolving latest release"
 # /releases/latest 404s while every release is marked prerelease, so resolve
@@ -37,17 +45,23 @@ VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=5"
 [ -n "$VERSION" ] || err "could not resolve the latest release — is the repo public yet?"
 VERSION="${VERSION#v}"
 
-BASE="spinip-${VERSION}-${TARGET}"
-URL="https://github.com/${REPO}/releases/download/v${VERSION}/${BASE}.tar.xz"
-SHA_URL="${URL}.sha256"
-
 TMPDIR_INSTALL="$(mktemp -d)"
 cleanup() { rm -rf "$TMPDIR_INSTALL"; }
 trap cleanup EXIT INT TERM
 
-log "downloading ${BASE}.tar.xz"
-curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.xz" "$URL"
-curl -fsSL -o "$TMPDIR_INSTALL/${BASE}.tar.xz.sha256" "$SHA_URL"
+BASE=""
+for t in $CANDIDATES; do
+  base="spinip-${VERSION}-${t}"
+  url="https://github.com/${REPO}/releases/download/v${VERSION}/${base}.tar.xz"
+  log "downloading ${base}.tar.xz"
+  if curl -fsSL -o "$TMPDIR_INSTALL/${base}.tar.xz" "$url" \
+  && curl -fsSL -o "$TMPDIR_INSTALL/${base}.tar.xz.sha256" "${url}.sha256"; then
+    BASE="$base"
+    break
+  fi
+  rm -f "$TMPDIR_INSTALL/${base}.tar.xz" "$TMPDIR_INSTALL/${base}.tar.xz.sha256"
+done
+[ -n "$BASE" ] || err "no release asset for ${CANDIDATES} in v${VERSION} — download it from https://github.com/${REPO}/releases"
 
 log "verifying checksum"
 (cd "$TMPDIR_INSTALL" && sed 's/  .*/  '"${BASE}"'.tar.xz/' "${BASE}.tar.xz.sha256" > check.sum && shasum -a 256 -c check.sum 2>/dev/null || sha256sum -c check.sum)

@@ -142,3 +142,24 @@ jobs:
             printf "%s\n" "$replay" | grep -q "^cloudflare" || { echo "cached replay lost its ranking"; exit 1; }
             SPINIP=/x/spinip bash /tests/e2e_hosts.sh
           '
+
+  # The musl build is statically linked: it must run on a system with no
+  # glibc at all. Alpine is that system.
+  container-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build the static musl binary
+        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl --prefix zig-out-musl --summary all
+
+      - name: Runtime smoke in Alpine
+        run: |
+          docker run --rm -v "$PWD/zig-out-musl/bin:/x:ro" -v "$PWD/tests:/tests:ro" alpine:3.20 sh -c '
+            apk add --no-cache bash >/dev/null
+            sh /tests/smoke_alpine.sh
+          '

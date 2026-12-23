@@ -1,9 +1,12 @@
 .zig-cache/
 zig-out/
+zig-out-musl/
 crates/spinip/target/
 dist/
 spinip-*-linux-gnu
 spinip-*-linux-gnu.sha256
+spinip-*-linux-musl
+spinip-*-linux-musl.sha256
 spinip-*-macos
 spinip-*-macos.sha256
 spinip-*-windows.exe

@@ -101,25 +101,35 @@ func downloadBinary() (string, error) {
 		tag = "v" + tag
 	}
 
-	target, ok := platformTarget()
+	targets, ok := platformTargets()
 	if !ok {
 		return "", fmt.Errorf("spinip has no release for %s %s", runtime.GOOS, runtime.GOARCH)
 	}
 	// The release assets are named after the version without the "v".
-	fileName := fmt.Sprintf("spinip-%s-%s", strings.TrimPrefix(tag, "v"), target)
-	if runtime.GOOS == "windows" {
-		fileName += ".exe"
+	var fileNames []string
+	for _, t := range targets {
+		name := fmt.Sprintf("spinip-%s-%s", strings.TrimPrefix(tag, "v"), t)
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		fileNames = append(fileNames, name)
 	}
+	fileName := fileNames[0]
 	if len(assets) > 0 {
-		found := false
-		for _, a := range assets {
-			if a == fileName {
-				found = true
+		fileName = ""
+		for _, name := range fileNames {
+			for _, a := range assets {
+				if a == name {
+					fileName = name
+					break
+				}
+			}
+			if fileName != "" {
 				break
 			}
 		}
-		if !found {
-			return "", fmt.Errorf("release %s has no %s yet", tag, fileName)
+		if fileName == "" {
+			return "", fmt.Errorf("release %s has none of %v yet", tag, fileNames)
 		}
 	}
 
@@ -191,8 +201,12 @@ func fetch(url string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// platformTarget maps the Go target to a release asset name.
-func platformTarget() (string, bool) {
+// platformTargets maps the Go target to release asset names, best first.
+//
+// Linux publishes two flavours: a statically linked musl build and a glibc
+// one. The musl build is static, so it runs on any Linux — glibc systems
+// included — and on musl systems the glibc build would not.
+func platformTargets() ([]string, bool) {
 	var arch string
 	switch runtime.GOARCH {
 	case "amd64":
@@ -200,20 +214,20 @@ func platformTarget() (string, bool) {
 	case "arm64":
 		arch = "aarch64"
 	default:
-		return "", false
+		return nil, false
 	}
 	var os string
 	switch runtime.GOOS {
 	case "linux":
-		os = "linux-gnu"
+		return []string{arch + "-linux-musl", arch + "-linux-gnu"}, true
 	case "darwin":
 		os = "macos"
 	case "windows":
 		os = "windows"
 	default:
-		return "", false
+		return nil, false
 	}
-	return arch + "-" + os, true
+	return []string{arch + "-" + os}, true
 }
 
 func cacheDir() string {

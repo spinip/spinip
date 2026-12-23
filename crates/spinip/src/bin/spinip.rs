@@ -98,23 +98,39 @@ fn download() -> Result<PathBuf, String> {
         (tag, Vec::new())
     };
 
-    let target = platform_target().ok_or_else(|| {
+    let targets = platform_targets().ok_or_else(|| {
         format!("spinip has no release for {} {}", std::env::consts::OS, std::env::consts::ARCH)
     })?;
     // The release assets are named after the version without the "v".
     let version = tag.trim_start_matches('v');
-    let file_name = if cfg!(windows) {
-        format!("spinip-{}-{}.exe", version, target)
-    } else {
-        format!("spinip-{}-{}", version, target)
-    };
+    let file_names: Vec<String> = targets
+        .iter()
+        .map(|t| {
+            if cfg!(windows) {
+                format!("spinip-{}-{}.exe", version, t)
+            } else {
+                format!("spinip-{}-{}", version, t)
+            }
+        })
+        .collect();
 
-    if !assets.is_empty() && !assets.iter().any(|a| *a == file_name) {
-        return Err(format!(
-            "release {tag} has no {file_name} yet (assets: {})",
-            assets.join(", ")
-        ));
-    }
+    // With the release in hand, pick the asset that exists; with a pinned
+    // version there is no list, so the download itself decides.
+    let file_name = if assets.is_empty() {
+        file_names[0].clone()
+    } else {
+        file_names
+            .iter()
+            .find(|f| assets.iter().any(|a| a == *f))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "release {tag} has none of {} yet (assets: {})",
+                    file_names.join(", "),
+                    assets.join(", ")
+                )
+            })?
+    };
 
     let dir = cache_dir().join(tag.trim_start_matches('v'));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -149,20 +165,24 @@ fn download() -> Result<PathBuf, String> {
     Ok(bin)
 }
 
-/// The release asset name for this platform.
-fn platform_target() -> Option<String> {
+/// The release asset names for this platform, best first.
+///
+/// Linux publishes two flavours: a statically linked musl build and a glibc
+/// one. The musl build is static, so it runs on any Linux — glibc systems
+/// included — and on musl systems the glibc build would not.
+fn platform_targets() -> Option<Vec<String>> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
         _ => return None,
     };
     let os = match std::env::consts::OS {
-        "linux" => "linux-gnu",
+        "linux" => return Some(vec![format!("{arch}-linux-musl"), format!("{arch}-linux-gnu")]),
         "macos" => "macos",
         "windows" => "windows",
         _ => return None,
     };
-    Some(format!("{arch}-{os}"))
+    Some(vec![format!("{arch}-{os}")])
 }
 
 fn cache_dir() -> PathBuf {

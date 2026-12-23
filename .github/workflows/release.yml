@@ -55,6 +55,10 @@ jobs:
         target:
           - x86_64-linux-gnu
           - aarch64-linux-gnu
+          # musl targets are statically linked: the binary needs no libc at
+          # all, so it runs on Alpine and on any other musl system.
+          - x86_64-linux-musl
+          - aarch64-linux-musl
           - x86_64-macos
           - aarch64-macos
           - x86_64-windows
@@ -119,6 +123,8 @@ jobs:
             dist/spinip-*.zip.sha256
             spinip-*-linux-gnu
             spinip-*-linux-gnu.sha256
+            spinip-*-linux-musl
+            spinip-*-linux-musl.sha256
             spinip-*-macos
             spinip-*-macos.sha256
             spinip-*-windows.exe
@@ -149,6 +155,8 @@ jobs:
             dist/spinip-*.zip.sha256
             spinip-*-linux-gnu
             spinip-*-linux-gnu.sha256
+            spinip-*-linux-musl
+            spinip-*-linux-musl.sha256
             spinip-*-macos
             spinip-*-macos.sha256
             spinip-*-windows.exe
