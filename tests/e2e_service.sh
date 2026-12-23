@@ -105,8 +105,10 @@ linux)
 	check $? "the timer runs spinip apply"
 	;;
 windows)
-	schtasks //Query //TN spinip //FO LIST 2>/dev/null | grep -qi "apply"
+	schtasks //Query //TN spinip //FO LIST >"$TMP/task.txt" 2>&1
+	grep -qi "apply" "$TMP/task.txt"
 	check $? "the task runs spinip apply"
+	sed 's/^/    task: /' "$TMP/task.txt" >&2
 	;;
 esac
 
