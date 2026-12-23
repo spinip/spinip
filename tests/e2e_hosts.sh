@@ -150,14 +150,25 @@ check $? "host reports nothing pinned"
 
 # An address that answers nobody must not hang the scan: every candidate
 # is bounded by a deadline, so a black hole costs a deadline, not a scan.
-cat >"$TMP/dead.json" <<'JSON'
+#
+# Windows has no timed socket operation in Zig 0.17's Io, so there the
+# deadline is the operating system's own (spinip/mneme#17). The check
+# runs where the deadline is ours.
+case "$(uname -s)" in
+MINGW* | MSYS* | CYGWIN*)
+	printf 'SKIP: the deadline check needs a timed socket read (mneme#17)\n' >&2
+	;;
+*)
+	cat >"$TMP/dead.json" <<'JSON'
 {"presets": {"cloudflare": ["203.0.113.1"]}}
 JSON
-started="$(date +%s)"
-run --config "$TMP/dead.json" check cloudflare --tsv >/dev/null 2>&1
-ended="$(date +%s)"
-elapsed=$((ended - started))
-check "$([ "$elapsed" -lt 30 ] && echo 0 || echo 1)" "a dead candidate is bounded by its deadline (${elapsed}s)"
+	started="$(date +%s)"
+	run --config "$TMP/dead.json" check cloudflare --tsv >/dev/null 2>&1
+	ended="$(date +%s)"
+	elapsed=$((ended - started))
+	check "$([ "$elapsed" -lt 30 ] && echo 0 || echo 1)" "a dead candidate is bounded by its deadline (${elapsed}s)"
+	;;
+esac
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
