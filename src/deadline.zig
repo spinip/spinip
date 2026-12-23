@@ -10,8 +10,10 @@ const Io = std.Io;
 // timeout — so the work runs as an async task and a watchdog cancels it
 // when the deadline passes.
 //
-// The task writes its result into a slot the caller owns. The caller
-// awaits the group, which fails with error.Timeout when the watchdog won.
+// The task writes its result into a slot the caller owns and says when it
+// is done. The caller waits for that, not for the group: the Io asserts
+// against awaiting a group while it is being cancelled, and the watchdog
+// does exactly that.
 
 /// What a task writes its result into. The caller owns the slot; the
 /// `done` flag says when the task is finished with it.
@@ -23,10 +25,9 @@ pub const Slot = struct {
         self.done.store(true, .release);
     }
 
-    /// Wait for a cancelled task to actually return. A task that was
-    /// cancelled mid-syscall comes back within a moment; one that is stuck
-    /// in something the Io cannot cancel does not, and the caller must
-    /// then treat its memory as still in use.
+    /// Wait for the task to finish. Returns false when it is still running
+    /// after the budget — the caller must then treat the memory the task
+    /// was given as still in use.
     pub fn waitDone(self: *Slot, io: Io, budget_ns: u64) bool {
         const deadline = Io.Timestamp.now(io, .awake).nanoseconds + budget_ns;
         while (!self.done.load(.acquire)) {
@@ -67,14 +68,17 @@ const Watchdog = struct {
 
 /// Run `task` under `timeout`.
 ///
-/// The task's arguments are passed through to `Io.async`, and the task
-/// must return `Cancelable!void` — it writes its result into a slot the
-/// caller owns. Returns error.Timeout when the deadline passed first.
+/// The task's arguments are passed through to `Io.async`; the task must
+/// write its result into the slot and call `slot.finish()` when it is
+/// done. `budget_ns` is how long the task may take past the deadline
+/// before the caller stops waiting for it.
 pub fn run(
     io: Io,
     timeout: Io.Timeout,
+    slot: *Slot,
     comptime task: anytype,
     args: std.meta.ArgsTuple(@TypeOf(task)),
+    budget_ns: u64,
 ) !void {
     var group: Io.Group = .init;
     group.async(io, task, args);
@@ -82,13 +86,17 @@ pub fn run(
     var watchdog = Watchdog{ .io = io, .group = &group, .timeout = timeout };
     const thread = std.Thread.spawn(.{}, Watchdog.run, .{&watchdog}) catch {
         // No watchdog, no deadline: the task still runs, just unbounded.
-        group.await(io) catch return error.Timeout;
+        _ = slot.waitDone(io, budget_ns);
         return;
     };
     defer thread.join();
 
-    group.await(io) catch return error.Timeout;
+    // Wait for the task itself. The group is never awaited: the Io
+    // asserts against an await racing a cancel, and the watchdog is
+    // exactly such a cancel.
+    const finished = slot.waitDone(io, budget_ns);
     watchdog.stop();
+    if (!finished) return error.Timeout;
 }
 
 /// A deadline as an `Io.Timeout`: `ns` from now on the awake clock.
@@ -112,7 +120,14 @@ test "a task that finishes in time is not cancelled" {
     };
 
     var slot = Slot{};
-    try run(io, timeoutIn(io, 10 * std.time.ns_per_s), Task.run, .{.{ .slot = &slot }});
+    try run(
+        io,
+        timeoutIn(io, 10 * std.time.ns_per_s),
+        &slot,
+        Task.run,
+        .{.{ .slot = &slot }},
+        10 * std.time.ns_per_s,
+    );
     try testing.expect(slot.done.load(.acquire));
     try testing.expect(slot.err == null);
 }
@@ -124,7 +139,7 @@ test "a task that overruns is cancelled" {
         slot: *Slot,
         fn run(self: @This()) void {
             // Longer than the deadline below.
-            Io.Clock.sleep(.{ .clock = .awake, .raw = .{ .nanoseconds = 30 * std.time.ns_per_s } }, io) catch {};
+            io.sleep(.{ .nanoseconds = 30 * std.time.ns_per_s }, .awake) catch {};
             self.slot.finish();
         }
     };
@@ -132,7 +147,14 @@ test "a task that overruns is cancelled" {
     var slot = Slot{};
     try testing.expectError(
         error.Timeout,
-        run(io, timeoutIn(io, 5 * std.time.ns_per_s), Task.run, .{.{ .slot = &slot }}),
+        run(
+            io,
+            timeoutIn(io, 5 * std.time.ns_per_s),
+            &slot,
+            Task.run,
+            .{.{ .slot = &slot }},
+            50 * std.time.ns_per_s,
+        ),
     );
     // The task is still winding down; the caller waits for it before
     // reusing its memory.
