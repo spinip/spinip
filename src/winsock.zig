@@ -76,7 +76,7 @@ const SO_SNDTIMEO = 0x1005;
 const SO_RCVTIMEO = 0x1006;
 const SO_ERROR = 0x1007;
 const FIONBIO: u32 = 0x8004667e;
-const SOCKET_ERROR = -1;
+const SOCKET_ERROR = std.math.maxInt(usize);
 
 const WSAEWOULDBLOCK = 10035;
 const WSAETIMEDOUT = 10060;
@@ -113,11 +113,17 @@ pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     ensureWinsock();
 
     const s = ws2_32.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == SOCKET_ERROR) return error.SocketFailed;
+    if (s == SOCKET_ERROR) {
+        std.debug.print("DBG socket() failed: {d}\n", .{lastError()});
+        return error.SocketFailed;
+    }
     errdefer _ = ws2_32.closesocket(s);
 
     var nonblocking: u32 = 1;
-    if (ws2_32.ioctlsocket(s, FIONBIO, &nonblocking) != 0) return error.SocketFailed;
+    if (ws2_32.ioctlsocket(s, FIONBIO, &nonblocking) != 0) {
+        std.debug.print("DBG ioctlsocket failed: {d}\n", .{lastError()});
+        return error.SocketFailed;
+    }
 
     var addr = SockaddrIn{
         .family = AF_INET,
@@ -127,7 +133,10 @@ pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     };
     if (ws2_32.connect(s, &addr, @sizeOf(SockaddrIn)) == SOCKET_ERROR) {
         const err = lastError();
-        if (err != WSAEWOULDBLOCK) return error.ConnectionRefused;
+        if (err != WSAEWOULDBLOCK) {
+            std.debug.print("DBG connect failed: {d}\n", .{err});
+            return error.ConnectionRefused;
+        }
     }
 
     var writefds = FdSet{ .count = 1, .sockets = @splat(0) };
@@ -135,16 +144,25 @@ pub fn connect(ip: [4]u8, port: u16, timeout_ms: u32) !Socket {
     var tv = Timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast(timeout_ms % 1000) };
     const ready = ws2_32.select(0, null, &writefds, null, &tv);
     if (ready == 0) return error.Timeout;
-    if (ready == SOCKET_ERROR) return error.SocketFailed;
+    if (ready == SOCKET_ERROR) {
+        std.debug.print("DBG select failed: {d}\n", .{lastError()});
+        return error.SocketFailed;
+    }
 
     var so_error: i32 = 0;
     var len: i32 = @sizeOf(i32);
     _ = ws2_32.getsockopt(s, SOL_SOCKET, SO_ERROR, @ptrCast(&so_error), &len);
-    if (so_error != 0) return error.ConnectionRefused;
+    if (so_error != 0) {
+        std.debug.print("DBG connect so_error={d}\n", .{so_error});
+        return error.ConnectionRefused;
+    }
 
     // Back to blocking: a blocking socket is what SO_RCVTIMEO works on.
     var blocking: u32 = 0;
-    if (ws2_32.ioctlsocket(s, FIONBIO, &blocking) != 0) return error.SocketFailed;
+    if (ws2_32.ioctlsocket(s, FIONBIO, &blocking) != 0) {
+        std.debug.print("DBG ioctlsocket(blocking) failed: {d}\n", .{lastError()});
+        return error.SocketFailed;
+    }
     try setTimeout(s, SO_RCVTIMEO, timeout_ms);
     try setTimeout(s, SO_SNDTIMEO, timeout_ms);
     return s;
