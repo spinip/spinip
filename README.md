@@ -227,9 +227,12 @@ void spinip_free(void *p, size_t len);
 printed — the same bytes the binary would print, so the library and the
 binary cannot drift apart.
 
-The file is named **`spinip.so`** (`spinip.dll` on Windows): SQLite derives an
-extension's entry point from its file name, so `spinip.so` is loaded as
-`sqlite3_spinip_init`.
+The file has to be named **`spinip.so`** (`spinip.dll` on Windows): SQLite
+derives an extension's entry point from its file name, and it keeps only the
+letters — `spinip.so` is loaded as `sqlite3_spinip_init`, while
+`spinip-0.5.0-x86_64-linux-gnu.so` would be looked up as
+`sqlite3_spinipxlinuxgnu_init`. The release archives ship the library under
+the name that works; if you take the versioned asset instead, rename it.
 
 A measurement blocks the query while it runs — that is what measuring is. The
 cached answers do not block.
