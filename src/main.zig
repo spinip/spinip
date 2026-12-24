@@ -11,7 +11,7 @@ const prober = @import("prober.zig");
 const service = @import("service.zig");
 const sites = @import("sites.zig");
 
-const version = "0.4.1";
+pub const version = "0.5.0";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
@@ -103,6 +103,25 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
 
+    const code = try run(init, out, err_out, args);
+    if (code != 0) std.process.exit(code);
+}
+
+/// The CLI itself, without the process-level parts: it never exits, and the
+/// output goes wherever the caller says. A shared library calls this
+/// in-process — the same code path the binary takes, so the two cannot
+/// drift apart.
+pub fn run(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !u8 {
+    const code = try runInner(init, out, err_out, args);
+    // The process-level exit skips defers, and the reason lives in the
+    // stderr buffer — without this flush every error would exit silently.
+    if (code != 0) err_out.flush() catch {};
+    return code;
+}
+
+fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !u8 {
+    const arena = init.arena.allocator();
+
     // A provider config is loaded before the arguments are parsed: the
     // config can introduce preset names the binary never heard of, and
     // those names have to be accepted as plain arguments.
@@ -111,24 +130,24 @@ pub fn main(init: std.process.Init) !void {
         cfg = config.load(init.io, arena, path) catch |err| {
             err_out.flush() catch {};
             std.debug.print("spinip: reading {s} failed: {s}\n", .{ path, @errorName(err) });
-            std.process.exit(2);
+            return 2;
         };
     }
 
     var parsed = try parseArgs(args, err_out, cfg);
     if (!parsed.ok) {
-        // std.process.exit skips defers, and the reason lives in the stderr
-        // buffer — without this flush every parse error exits silently.
+        // The reason lives in the stderr buffer — without this flush every
+        // parse error would exit silently.
         err_out.flush() catch {};
-        std.process.exit(2);
+        return 2;
     }
     if (parsed.help) {
         try out.writeAll(usage);
-        return;
+        return 0;
     }
     if (parsed.version) {
         try out.writeAll("spinip " ++ version ++ "\n");
-        return;
+        return 0;
     }
 
     const action = parsed.action;
@@ -153,7 +172,7 @@ pub fn main(init: std.process.Init) !void {
         .clean => {
             const outcome = atomic.cleanHosts(init.io, arena, init.environ_map.get("HOME")) catch |err| {
                 std.debug.print("spinip: cleaning {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
-                std.process.exit(1);
+                return 1;
             };
             var note: []const u8 = "";
             if (outcome == .written and flush.flush(init.io, arena)) note = "resolver cache flushed";
@@ -202,7 +221,7 @@ pub fn main(init: std.process.Init) !void {
         .host => {
             const pins = atomic.listPins(init.io, arena) catch |err| {
                 std.debug.print("spinip: reading {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
-                std.process.exit(1);
+                return 1;
             };
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = cache.nowSeconds(init.io) };
             if (pins.len == 0) {
@@ -215,7 +234,7 @@ pub fn main(init: std.process.Init) !void {
         .service => {
             service.run(init.io, arena, service_cmd, init.environ_map.get("HOME"), out) catch |err| {
                 std.debug.print("spinip: {s}\n", .{service.explain(err)});
-                std.process.exit(1);
+                return 1;
             };
         },
         .site => {
@@ -570,7 +589,7 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 const outcome = atomic.writeHosts(init.io, arena, pins.items, init.environ_map.get("HOME")) catch |err| {
                     std.debug.print("spinip: writing {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
-                    std.process.exit(1);
+                    return 1;
                 };
                 var note: []const u8 = "";
                 if (outcome == .written and flush.flush(init.io, arena)) note = "resolver cache flushed";
@@ -583,6 +602,7 @@ pub fn main(init: std.process.Init) !void {
             try emitter.done();
         },
     }
+    return 0;
 }
 
 const Scan = struct { probed: usize, results: []prober.Result };

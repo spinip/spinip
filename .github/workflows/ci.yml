@@ -155,3 +155,35 @@ jobs:
             apk add --no-cache bash >/dev/null
             sh /tests/smoke_alpine.sh
           '
+
+  # The library: the same code behind a C ABI, and SQLite as one of its
+  # hosts. The checks here are the ones a host would make.
+  library:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build the library
+        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu --prefix zig-out-lib --summary all
+
+      - name: The SQLite ABI, checked against the C compiler
+        shell: bash
+        run: |
+          sudo apt-get install -y libsqlite3-dev
+          bash tools/check_sqlite_abi.sh /usr/include
+
+      - name: The SQLite extension
+        shell: bash
+        run: |
+          sudo apt-get install -y sqlite3
+          bash tests/sqlite_ext.sh ./zig-out-lib/spinip.so
+
+      - name: The C ABI
+        shell: bash
+        run: |
+          cc -o /tmp/abi_smoke tests/abi_smoke.c ./zig-out-lib/lib/libspinip.so -Wl,-rpath,$PWD/zig-out-lib/lib
+          /tmp/abi_smoke

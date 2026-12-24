@@ -192,6 +192,48 @@ sections, err := client.Check("github")
 Both need the CLI **0.2.0 or newer** — that is where the JSON output gained
 its `kind` tag.
 
+## As a library
+
+The same code, behind a C ABI. Any host that can `dlopen` the file can drive a
+measurement — SQLite is one of them, and only one of them.
+
+```sh
+sqlite3 :memory: ".load ./spinip.so" \
+  "create virtual table e using spinip_edges;
+   select rank, ip, round(mbps, 2), colo from e where host = 'cdn.jsdelivr.net';"
+```
+
+| in SQL | what it gives |
+|---|---|
+| `spinip_version()` | the version |
+| `spinip_rank('host')` | the ranking of a domain, as JSON — a real measurement |
+| `spinip_cached('preset')` | the cached ranking, as JSON — no probing |
+| `spinip_pins` | a virtual table: what spinip has pinned |
+| `spinip_edges` | a virtual table: the measured edges of a domain |
+
+For hosts that are not SQLite, the C ABI:
+
+```c
+spinip_ctx *spinip_ctx_new(void);
+void spinip_ctx_free(spinip_ctx *ctx);
+int spinip_run(spinip_ctx *ctx, const char *const *argv, int argc, char **out, size_t *out_len);
+int spinip_rank(spinip_ctx *ctx, const char *host, char **out, size_t *out_len);
+int spinip_pins(spinip_ctx *ctx, char **out, size_t *out_len);
+const char *spinip_version(void);
+void spinip_free(void *p, size_t len);
+```
+
+`spinip_run` takes the CLI's own arguments and gives back what the command
+printed — the same bytes the binary would print, so the library and the
+binary cannot drift apart.
+
+The file is named **`spinip.so`** (`spinip.dll` on Windows): SQLite derives an
+extension's entry point from its file name, so `spinip.so` is loaded as
+`sqlite3_spinip_init`.
+
+A measurement blocks the query while it runs — that is what measuring is. The
+cached answers do not block.
+
 ## Your own candidates
 
 `spinip.json` names the addresses to measure, instead of sampling a
