@@ -7,6 +7,7 @@ const Host = @import("host.zig").Host;
 // The SQLite shell lives in the same library: one file, two doors.
 comptime {
     _ = @import("sqlite_ext.zig");
+    _ = @import("duckdb_ext.zig");
 }
 
 /// The library's handle. One per thread that wants to measure: it owns the

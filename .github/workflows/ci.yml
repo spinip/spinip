@@ -187,3 +187,12 @@ jobs:
         run: |
           cc -o /tmp/abi_smoke tests/abi_smoke.c ./zig-out-lib/lib/libspinip.so -Wl,-rpath,$PWD/zig-out-lib/lib
           /tmp/abi_smoke
+
+      # DuckDB loads the same library under a different name: the entry
+      # point is derived from the file name, and the file carries a
+      # 512-byte footer DuckDB reads.
+      - name: The DuckDB extension
+        shell: bash
+        run: |
+          python3 -m pip install --quiet duckdb
+          python3 tests/duckdb_ext.py ./zig-out-lib/spinip.so

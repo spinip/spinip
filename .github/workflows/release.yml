@@ -87,6 +87,27 @@ jobs:
       - name: Build the library
         run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} --prefix dist/lib --summary all
 
+      # DuckDB loads an extension by its file name: "spinip.duckdb_extension"
+      # is loaded as "spinip_init_c_api". The file is the same library with
+      # DuckDB's 512-byte footer appended.
+      - name: Write DuckDB's footer
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARGET="${{ matrix.target }}"
+          case "${TARGET}" in
+            x86_64-linux-*) PLATFORM="linux_amd64" ;;
+            aarch64-linux-*) PLATFORM="linux_arm64" ;;
+            x86_64-macos) PLATFORM="osx_amd64" ;;
+            aarch64-macos) PLATFORM="osx_arm64" ;;
+            x86_64-windows) PLATFORM="windows_amd64" ;;
+            aarch64-windows) PLATFORM="windows_arm64" ;;
+            *) echo "unknown target ${TARGET}" >&2; exit 1 ;;
+          esac
+          if [ -f dist/lib/spinip.dll ]; then LIB="dist/lib/spinip.dll"; else LIB="dist/lib/spinip.so"; fi
+          cp "${LIB}" "dist/lib/spinip.duckdb_extension"
+          python3 tools/duckdb_footer.py "dist/lib/spinip.duckdb_extension" "${VERSION}" v1.2.0 "${PLATFORM}"
+
       - name: Package
         run: |
           set -eu
@@ -101,6 +122,9 @@ jobs:
           if [[ "${TARGET}" == *windows* ]]; then
             cp zig-out/bin/spinip.exe "dist/${STAGE}/"
             cp dist/lib/spinip.dll "dist/${STAGE}/"
+            cp dist/lib/spinip.duckdb_extension "dist/${STAGE}/"
+            cp dist/lib/spinip.duckdb_extension "spinip-${VERSION}-${TARGET}.duckdb_extension"
+            sha256sum "spinip-${VERSION}-${TARGET}.duckdb_extension" > "spinip-${VERSION}-${TARGET}.duckdb_extension.sha256"
             cp dist/lib/spinip.dll "spinip-${VERSION}-${TARGET}.dll"
             sha256sum "spinip-${VERSION}-${TARGET}.dll" > "spinip-${VERSION}-${TARGET}.dll.sha256"
             (cd dist && zip -qr "${STAGE}.zip" "${STAGE}")
@@ -113,6 +137,9 @@ jobs:
           else
             cp zig-out/bin/spinip "dist/${STAGE}/"
             cp dist/lib/spinip.so "dist/${STAGE}/"
+            cp dist/lib/spinip.duckdb_extension "dist/${STAGE}/"
+            cp dist/lib/spinip.duckdb_extension "spinip-${VERSION}-${TARGET}.duckdb_extension"
+            sha256sum "spinip-${VERSION}-${TARGET}.duckdb_extension" > "spinip-${VERSION}-${TARGET}.duckdb_extension.sha256"
             cp dist/lib/spinip.so "spinip-${VERSION}-${TARGET}.so"
             sha256sum "spinip-${VERSION}-${TARGET}.so" > "spinip-${VERSION}-${TARGET}.so.sha256"
             # Normalize mtimes to the commit timestamp so archive bytes are
@@ -149,6 +176,14 @@ jobs:
             spinip-*-windows.exe.sha256
             spinip-*-windows.dll
             spinip-*-windows.dll.sha256
+            spinip-*-linux-gnu.duckdb_extension
+            spinip-*-linux-gnu.duckdb_extension.sha256
+            spinip-*-linux-musl.duckdb_extension
+            spinip-*-linux-musl.duckdb_extension.sha256
+            spinip-*-macos.duckdb_extension
+            spinip-*-macos.duckdb_extension.sha256
+            spinip-*-windows.duckdb_extension
+            spinip-*-windows.duckdb_extension.sha256
 
       # Release body = English changelog, a rule, then the Chinese one;
       # frontmatter is stripped because GitHub renders it as plain text.
@@ -189,3 +224,11 @@ jobs:
             spinip-*-windows.exe.sha256
             spinip-*-windows.dll
             spinip-*-windows.dll.sha256
+            spinip-*-linux-gnu.duckdb_extension
+            spinip-*-linux-gnu.duckdb_extension.sha256
+            spinip-*-linux-musl.duckdb_extension
+            spinip-*-linux-musl.duckdb_extension.sha256
+            spinip-*-macos.duckdb_extension
+            spinip-*-macos.duckdb_extension.sha256
+            spinip-*-windows.duckdb_extension
+            spinip-*-windows.duckdb_extension.sha256

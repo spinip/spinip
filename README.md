@@ -227,12 +227,50 @@ void spinip_free(void *p, size_t len);
 printed — the same bytes the binary would print, so the library and the
 binary cannot drift apart.
 
-The file has to be named **`spinip.so`** (`spinip.dll` on Windows): SQLite
-derives an extension's entry point from its file name, and it keeps only the
-letters — `spinip.so` is loaded as `sqlite3_spinip_init`, while
-`spinip-0.5.0-x86_64-linux-gnu.so` would be looked up as
-`sqlite3_spinipxlinuxgnu_init`. The release archives ship the library under
-the name that works; if you take the versioned asset instead, rename it.
+### DuckDB
+
+The same library is a DuckDB extension too — DuckDB is another host, not
+another implementation:
+
+```sh
+duckdb -c ".load ./spinip.duckdb_extension" \
+  "select rank, ip, round(mbps, 2), colo from spinip_edges('cdn.jsdelivr.net');"
+```
+
+| in SQL | what it gives |
+|---|---|
+| `spinip_version()` | the version |
+| `spinip_rank('host')` | the ranking of a domain, as JSON — a real measurement |
+| `spinip_cached('preset')` | the cached ranking, as JSON — no probing |
+| `spinip_pins()` | a table function: what spinip has pinned |
+| `spinip_edges('host')` | a table function: the measured edges of a domain |
+
+DuckDB has its own rules for an extension file:
+
+- **The name decides the entry point.** `spinip.duckdb_extension` is loaded as
+  `spinip_init_c_api`; a file called `spinip-0.5.0-x86_64-linux-gnu.so` would
+  be looked up under a name no symbol has.
+- **The file carries a 512-byte footer** — the magic value, the platform, the C
+  API version, the extension version and the ABI. `tools/duckdb_footer.py`
+  writes it.
+- **The C API version is `v1.2.0`** — the oldest one this extension needs.
+  DuckDB accepts any v1.x at or below its own, and the members are only ever
+  appended, so the same file keeps working on a newer DuckDB.
+
+### The file names
+
+Both hosts derive the entry point from the file name, so the name is part of
+the interface:
+
+| host | the file is called | the entry point |
+|---|---|---|
+| SQLite | `spinip.so` (`spinip.dll` on Windows) | `sqlite3_spinip_init` |
+| DuckDB | `spinip.duckdb_extension` | `spinip_init_c_api` |
+
+SQLite keeps only the letters of the name, so `spinip-0.5.0-x86_64-linux-gnu.so`
+would be looked up as `sqlite3_spinipxlinuxgnu_init`. The release archives ship
+the library under the names that work; if you take a versioned asset instead,
+rename it.
 
 A measurement blocks the query while it runs — that is what measuring is. The
 cached answers do not block.

@@ -11,7 +11,7 @@ const prober = @import("prober.zig");
 const service = @import("service.zig");
 const sites = @import("sites.zig");
 
-pub const version = "0.5.0";
+pub const version = "0.5.1";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
