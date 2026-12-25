@@ -1,7 +1,6 @@
 # SpinIP
 
 > **Speed-pin the fastest edge IPs to your /etc/hosts.**
-> A zero-daemon, blazing-fast Zig CLI to benchmark Anycast / multi-homed endpoints and atomically update /etc/hosts.
 
 ![release](https://img.shields.io/github/v/release/spinip/spinip)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -20,7 +19,7 @@ spinip apply                 # pin the winner into /etc/hosts (one sudo)
 CDN front doors are Anycast: the same hostname is served by many edge IPs, and the one your resolver picks is not always the fastest from your network. SpinIP benchmarks candidate IPs with **real traffic** — TCP handshake, then a real TLS handshake with SNI, then an HTTP download — and pins the winners into `/etc/hosts`, atomically and idempotently.
 
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
-- **Tiny, dependency-free** — no third-party packages at all (`build.zig.zon` lists none); the whole program is Zig's standard library (`std.Io`, `std.crypto.tls`, `std.json`) plus 7,500 lines of its own. One binary per platform, 1.1 MB (macOS) to 1.5 MB (Linux, statically linked).
+- **Tiny, dependency-free** — no third-party packages at all; one binary per platform, 1.1 MB on macOS and 1.5 MB on Linux, where it is statically linked and needs no libc.
 - **Three sources of candidates**:
   - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny, Gcore, Imperva, CacheFly, Azure Front Door)
   - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
@@ -212,13 +211,17 @@ sqlite3 :memory: ".load ./spinip.so" \
    select rank, ip, round(mbps, 2), colo from e where host = 'cdn.jsdelivr.net';"
 ```
 
-| in SQL | what it gives |
-|---|---|
-| `spinip_version()` | the version |
-| `spinip_rank('host')` | the ranking of a domain, as JSON — a real measurement |
-| `spinip_cached('preset')` | the cached ranking, as JSON — no probing |
-| `spinip_pins` | a virtual table: what spinip has pinned |
-| `spinip_edges` | a virtual table: the measured edges of a domain |
+| in SQL | what it gives | SQLite | DuckDB |
+|---|---|---|---|
+| `spinip_version()` | the version | `spinip_version()` | `spinip_version()` |
+| `spinip_rank('host')` | the ranking of a domain, as JSON — a real measurement | `spinip_rank('host')` | `spinip_rank('host')` |
+| `spinip_cached('preset')` | the cached ranking, as JSON — no probing | `spinip_cached('preset')` | `spinip_cached('preset')` |
+| `spinip_pins` | what spinip has pinned | `spinip_pins` | `spinip_pins()` |
+| `spinip_edges` | the measured edges of a domain | `spinip_edges` | `spinip_edges('host')` |
+
+The two hosts differ in how they take arguments: SQLite's virtual tables take a
+`host` column in a `where` clause, DuckDB's table functions take it in
+brackets.
 
 For hosts that are not SQLite, the C ABI:
 
@@ -236,8 +239,7 @@ void spinip_free(void *p, size_t len);
 printed — the same bytes the binary would print, so the library and the
 binary cannot drift apart.
 
-⇒ One implementation, one set of numbers: a query and a terminal line never
-disagree.
+⇒ One implementation, one set of numbers.
 
 ### DuckDB
 
@@ -253,13 +255,9 @@ The `--unsigned` switch is DuckDB's own: the file spinip publishes is not
 signed by DuckDB, so the host has to say that it accepts an unsigned
 extension. It can only be given when the database is opened.
 
-| in SQL | what it gives |
-|---|---|
-| `spinip_version()` | the version |
-| `spinip_rank('host')` | the ranking of a domain, as JSON — a real measurement |
-| `spinip_cached('preset')` | the cached ranking, as JSON — no probing |
-| `spinip_pins()` | a table function: what spinip has pinned |
-| `spinip_edges('host')` | a table function: the measured edges of a domain |
+The same five names work in DuckDB — the table functions take their argument in
+brackets there (`spinip_edges('host')`), where SQLite's virtual tables take a
+`host` column in a `where` clause.
 
 DuckDB has its own rules for an extension file:
 
