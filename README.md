@@ -313,11 +313,13 @@ let conn = duckdb::Connection::open_with_flags(":memory:", cfg)?;
 conn.execute_batch(&format!("LOAD '{path}'"))?;
 ```
 
-**From a command line** — `dudb` (a DuckDB distribution for agents) takes the
-same switch as a flag or an environment variable, and says how to turn it on
-when it refuses:
+**From a command line** — the official DuckDB CLI calls the switch
+`--unsigned`, and `dudb` (a DuckDB distribution for agents) takes it as a
+flag or an environment variable and says how to turn it on when it refuses:
 
 ```sh
+duckdb --unsigned -c "LOAD './spinip.duckdb_extension'; select spinip_version();"
+
 dudb --allow-unsigned-extensions sql "LOAD './spinip.duckdb_extension'; select spinip_version();"
 DUCKDB_ALLOW_UNSIGNED_EXTENSIONS=1 dudb sql "LOAD './spinip.duckdb_extension'; select * from spinip_edges('cdn.jsdelivr.net');"
 ```
