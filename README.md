@@ -304,6 +304,15 @@ documents the recipe.
 time. The official DuckDB extensions are signed, so they do not need it; an
 extension built outside DuckDB's own repository does.
 
+**In Rust** — the shape the DuckDB bindings use — the switch is one call, and
+the whole thing is a copy-paste:
+
+```rust
+let cfg = duckdb::Config::default().allow_unsigned_extensions()?;
+let conn = duckdb::Connection::open_with_flags(":memory:", cfg)?;
+conn.execute_batch(&format!("LOAD '{path}'"))?;
+```
+
 ### The file names
 
 Both hosts derive the entry point from the file name, so the name is part of
