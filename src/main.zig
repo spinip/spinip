@@ -769,6 +769,9 @@ const Parsed = struct {
 /// Probing is `check`, writing hosts is `apply` — both explicit.
 fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !Parsed {
     var p: Parsed = .{};
+    // The list of accepted preset names, built from the code so it cannot
+    // drift: the buffer has to outlive the message it goes into.
+    var names_buf: [256]u8 = undefined;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg: []const u8 = args[i];
@@ -806,7 +809,8 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
                 } else if (cfg.find(v) != null) {
                     addPreset(&p.presets, &p.n_presets, v);
                 } else {
-                    return missing(errors, &p, "unknown preset '{s}' (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd | github | gh, or a group: cdn | code | cloud)\n", .{v});
+                    const names = cidr.acceptedNamesLine(names_buf[0..]);
+                    return missing(errors, &p, "unknown preset '{s}' ({s})\n", .{ v, names });
                 }
             }
         } else if (is(arg, "--config")) {
@@ -878,7 +882,10 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
                     p.paths[p.n_domains] = resolvePath(arg, host);
                     p.n_domains += 1;
                 },
-                .invalid => return missing(errors, &p, "'{s}' is neither a preset (cloudflare | cf | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor | afd) nor a domain\n", .{arg}),
+                .invalid => {
+                    const names = cidr.acceptedNamesLine(names_buf[0..]);
+                    return missing(errors, &p, "'{s}' is neither a preset ({s}) nor a domain — to measure a site, use `spinip test {s}`\n", .{ arg, names, arg });
+                },
             }
         }
     }

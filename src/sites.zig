@@ -26,6 +26,7 @@ pub const all = [_]Site{
     .{ .name = "steam", .host = "steamcdn-a.akamaihd.net", .path = "/client/steam_client_win32", .body = true, .what = "Steam content CDN — the client bootstrapper is the one public file" },
     .{ .name = "epic", .host = "download.epicgames.com", .what = "Epic downloads — root answers 403, bandwidth not measurable" },
     .{ .name = "riot", .host = "riotgames.com", .what = "Riot — small pool, handshake ranking only" },
+    .{ .name = "hf", .host = "huggingface.co", .what = "Hugging Face itself — the transfer hosts are hf-xet / hf-lfs" },
     .{ .name = "hf-xet", .host = "transfer.xethub.hf.co", .what = "Hugging Face transfers — root answers 403, bandwidth not measurable" },
     .{ .name = "hf-lfs", .host = "cdn-lfs-us-1.hf.co", .what = "Hugging Face LFS — root answers without a body" },
 };

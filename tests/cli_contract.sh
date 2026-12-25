@@ -104,6 +104,14 @@ expect_stderr "conflicts" "two output flags say so"
 
 expect_exit 2 "an unknown preset is rejected" check nonsense
 expect_stderr "is neither a preset" "an unknown preset says so"
+# The list in that message is built from the code, so it cannot fall behind
+# what is accepted: the aliases and the groups are in it.
+expect_stderr "gh |" "the preset list names the aliases"
+expect_stderr "cdn | code | cloud" "the preset list names the groups"
+expect_stderr "spinip test nonsense" "the refusal says how to measure a site instead"
+# `hf` is the short name for huggingface.co, in the built-in site library.
+expect_exit 0 "the site library lists hf" site
+expect_stdout "hf " "the site library has an hf entry"
 
 expect_exit 2 "an unknown service command is rejected" service explode
 expect_stderr "unknown service command" "an unknown service command says so"

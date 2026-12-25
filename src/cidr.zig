@@ -714,6 +714,36 @@ pub const presets = [_]Preset{
 /// of Google with no CDN subset, and its edges do not answer from here).
 pub const groups = [_][]const u8{ "cdn", "code", "cloud" };
 
+/// Every name a preset can be called by: the presets themselves, their
+/// aliases, and the groups. The error messages list them — and the list is
+/// built from here, so it cannot drift from what is actually accepted.
+/// The same list on one line: "a | b | c". The buffer comes from the
+/// caller, so the error message needs no allocation.
+pub fn acceptedNamesLine(buf: []u8) []const u8 {
+    var used: usize = 0;
+    var first = true;
+    const put = struct {
+        fn add(b: []u8, u: *usize, was_first: *bool, s: []const u8) void {
+            if (!was_first.*) {
+                if (u.* + 3 > b.len) return;
+                b[u.*] = ' ';
+                b[u.* + 1] = '|';
+                b[u.* + 2] = ' ';
+                u.* += 3;
+            }
+            was_first.* = false;
+            const n = @min(s.len, b.len - u.*);
+            @memcpy(b[u.* .. u.* + n], s[0..n]);
+            u.* += n;
+        }
+    }.add;
+
+    for (presets) |p| put(buf, &used, &first, p.name);
+    for (preset_aliases) |a| put(buf, &used, &first, a.alias);
+    for (groups) |g| put(buf, &used, &first, g);
+    return buf[0..used];
+}
+
 pub fn isGroup(name: []const u8) bool {
     for (groups) |g| {
         if (std.mem.eql(u8, g, name)) return true;
@@ -737,7 +767,7 @@ pub fn expandGroup(group: []const u8, buf: *[16][]const u8, n: *usize) bool {
 
 /// Input aliases: accepted everywhere a preset name is (flag or positional),
 /// but sections, pins and the cache always carry the canonical name.
-const preset_aliases = [_]struct { alias: []const u8, canonical: []const u8 }{
+pub const preset_aliases = [_]struct { alias: []const u8, canonical: []const u8 }{
     .{ .alias = "cf", .canonical = "cloudflare" },
     .{ .alias = "afd", .canonical = "frontdoor" },
     .{ .alias = "gh", .canonical = "github" },
