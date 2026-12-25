@@ -66,3 +66,7 @@ them, which the house style (see `edwinjhlee/ai`, the skill
 3. Write `changelog/vX.Y.Z.md` and `changelog/vX.Y.Z.cn.md`.
 4. Tag `vX.Y.Z` **and** `golang/vX.Y.Z`; publish the crate.
 5. The release workflow builds the eight targets and the library for each.
+6. **Sync `install.sh` to the site** (`spinip/spinip.github.io`) — the site
+   serves that copy, and the one-liner comes from it. A copy that drifts
+   breaks the install for everybody, silently: the site's installer asked for
+   an asset name no release ever shipped, and Linux users got a 404.
