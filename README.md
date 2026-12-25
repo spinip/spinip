@@ -7,12 +7,20 @@
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![zig](https://img.shields.io/badge/zig-0.17.1-f7a41d)
 
+**The CDN gave your site a slow edge. Measure the edges with real traffic and
+pin the fast one into `/etc/hosts` — 1.1 MB, one command, no daemon.**
+
+```sh
+spinip check cloudflare      # measure the edges, print the ranking
+spinip apply                 # pin the winner into /etc/hosts (one sudo)
+```
+
 ## Why
 
 CDN front doors are Anycast: the same hostname is served by many edge IPs, and the one your resolver picks is not always the fastest from your network. SpinIP benchmarks candidate IPs with **real traffic** — TCP handshake, then a real TLS handshake with SNI, then an HTTP download — and pins the winners into `/etc/hosts`, atomically and idempotently.
 
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
-- **Tiny, dependency-free** — ~95% Zig standard library (`std.net`, `std.crypto.tls`, `std.json`, `std.Thread.Pool`); a single 1–2 MB static binary per platform.
+- **Tiny, dependency-free** — no third-party packages at all (`build.zig.zon` lists none); the whole program is Zig's standard library (`std.Io`, `std.crypto.tls`, `std.json`) plus 7,500 lines of its own. One binary per platform, 1.1 MB (macOS) to 1.5 MB (Linux, statically linked).
 - **Three sources of candidates**:
   - **CIDR** — sample official public ranges (Cloudflare, Fastly, CloudFront, Bunny, Gcore, Imperva, CacheFly, Azure Front Door)
   - **DoH** — ask public resolvers worldwide (1.1.1.1, 8.8.8.8, 223.5.5.5) and merge every IP a big site resolves to globally — for GitHub, HuggingFace and friends
@@ -189,8 +197,9 @@ client, err := spinip.New()
 sections, err := client.Check("github")
 ```
 
-Both need the CLI **0.2.0 or newer** — that is where the JSON output gained
-its `kind` tag.
+Both fetch the CLI of the same version as the client. The JSON they read
+gained its `kind` tag in **0.2.0**, so a client from that version on works
+against any newer CLI.
 
 ## As a library
 
@@ -227,15 +236,22 @@ void spinip_free(void *p, size_t len);
 printed — the same bytes the binary would print, so the library and the
 binary cannot drift apart.
 
+⇒ One implementation, one set of numbers: a query and a terminal line never
+disagree.
+
 ### DuckDB
 
 The same library is a DuckDB extension too — DuckDB is another host, not
 another implementation:
 
 ```sh
-duckdb -c ".load ./spinip.duckdb_extension" \
+duckdb --unsigned -c ".load ./spinip.duckdb_extension" \
   "select rank, ip, round(mbps, 2), colo from spinip_edges('cdn.jsdelivr.net');"
 ```
+
+The `--unsigned` switch is DuckDB's own: the file spinip publishes is not
+signed by DuckDB, so the host has to say that it accepts an unsigned
+extension. It can only be given when the database is opened.
 
 | in SQL | what it gives |
 |---|---|
@@ -389,6 +405,9 @@ API. So on Windows spinip speaks Winsock itself ([`src/winsock.zig`](src/winsock
 a blocking socket, a connect bounded by `WSAPoll`, and a receive timeout
 re-armed with the time left before every read.
 
+⇒ A scan that starts always finishes, on every platform — which is what makes
+the rest of the tool predictable.
+
 ## How it's put together
 
 One verb, one job, and the modules it can reach. **main** is the module that does the
@@ -448,6 +467,7 @@ scheduler is per platform:
 | `e2e-windows` | the hosts file (as an administrator) and the scheduled task |
 | `container-smoke` | the Linux binary in a container, the whole hosts path |
 | `container-musl` | the static musl binary in Alpine — a system with no glibc at all |
+| `library` | the C ABI from a C program, and the SQLite and DuckDB extensions loaded and queried |
 
 A release is cut from a commit whose run is green; the release workflow
 re-runs the same gate.
@@ -486,9 +506,19 @@ hosts write) only happen when something actually changed:
 - [x] M1 — probe funnel: `spinip --dry-run --preset <name>` prints a real ranking
 - [x] M2 — atomic, idempotent hosts refresh + verbs + DNS flush + `service` + output modes
 - [x] M3a — `spinip test <domain>...`: DoH aggregation across public resolvers + ranking
-- [ ] M3b — fast health check, pinning bare domains (`--config` shipped)
+- [x] M3b — your own candidate list (`--config`), so a run is repeatable
 - [x] M4 — v0.1.0 release
 - [x] M5 — `--lite` metered mode, `--prefer` provider filter, HTTP status + failure attribution
+- [x] M6 — the same code as a library: a C ABI, plus SQLite and DuckDB extensions
+- [ ] M7 — pinning a bare domain (`spinip apply example.com`), the one thing `apply` still refuses
+
+## Start here
+
+```sh
+spinip check cloudflare     # measure the edges and print the ranking
+spinip apply                # pin the winner into /etc/hosts
+spinip --config spinip.json check mycdn   # measure your own list, the same way every time
+```
 
 ## License
 
