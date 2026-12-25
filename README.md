@@ -313,6 +313,15 @@ let conn = duckdb::Connection::open_with_flags(":memory:", cfg)?;
 conn.execute_batch(&format!("LOAD '{path}'"))?;
 ```
 
+**From a command line** — `dudb` (a DuckDB distribution for agents) takes the
+same switch as a flag or an environment variable, and says how to turn it on
+when it refuses:
+
+```sh
+dudb --allow-unsigned-extensions sql "LOAD './spinip.duckdb_extension'; select spinip_version();"
+DUCKDB_ALLOW_UNSIGNED_EXTENSIONS=1 dudb sql "LOAD './spinip.duckdb_extension'; select * from spinip_edges('cdn.jsdelivr.net');"
+```
+
 ### The file names
 
 Both hosts derive the entry point from the file name, so the name is part of
