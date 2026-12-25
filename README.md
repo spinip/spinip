@@ -268,6 +268,42 @@ DuckDB has its own rules for an extension file:
   ("Cannot change allow_unsigned_extensions setting while database is
   running").
 
+### Loading it into DuckDB, end to end
+
+Two things have to be right, and they are on different sides of the link.
+
+**The host has to accept an unsigned extension.** The file spinip publishes is
+not signed by DuckDB, so the database has to be opened with the switch:
+
+```c
+duckdb_config cfg;
+duckdb_create_config(&cfg);
+duckdb_set_config(cfg, "allow_unsigned_extensions", "true");
+duckdb_open_ext(NULL, &db, cfg, &err);   /* a later SET is refused */
+```
+
+**The engine has to be linked so its registration survives.** DuckDB keeps the
+registration of the built-in extensions in an archive nothing references, so a
+linker drops it unless it is told to take it whole — and a program that lost
+it is told *"this build does not link the loadable_extensions library"*, which
+reads like the extension's fault and is not. Per platform:
+
+| platform | the registration | the engine |
+|---|---|---|
+| macOS | `-Wl,-force_load,<pkg>/libduckdb_static_extension_autoregister.a` | `<pkg>/libduckdb_static.a` |
+| Linux | `-Wl,--whole-archive <pkg>/libduckdb_static_extension_autoregister.a -Wl,--no-whole-archive` | `<pkg>/libduckdb_static.a` |
+| Windows | `/WHOLEARCHIVE:libduckdb_static_extension_autoregister.lib` | `libduckdb_static.lib` |
+
+⇒ The **Rust** shape needs neither: the crate that carries the link
+instructions already takes the registration whole ⇒ ⇒ ⇒ so `duckdbx`'s own
+consumers were never affected ⇒ ⇒ ⇒ and what was broken was a **C program
+that reads the package's instructions** ⇒ ⇒ ⇒ which is why the package now
+documents the recipe.
+
+⇒ What is left is the host's half, and it is small: the switch above, at open
+time. The official DuckDB extensions are signed, so they do not need it; an
+extension built outside DuckDB's own repository does.
+
 ### The file names
 
 Both hosts derive the entry point from the file name, so the name is part of
