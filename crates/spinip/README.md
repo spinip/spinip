@@ -89,8 +89,9 @@ spinip` put the launcher on your `PATH`, it hands over to the real executable,
 downloading the release for your platform on first use and verifying its
 checksum.
 
-Requires the spinip CLI **0.2.0 or newer** — that is where the JSON output
-gained its `kind` tag.
+The launcher fetches the CLI of **the same version as the crate**, so the two
+cannot drift apart. The JSON it reads gained its `kind` tag in CLI **0.2.0**;
+every version since then works.
 
 ## Links
 

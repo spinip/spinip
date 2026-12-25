@@ -97,10 +97,13 @@ This package does not measure anything — the spinip binary does. The client ru
 `spinip … --json` and parses the answer, so there is exactly one implementation
 of the measurement and one source of truth for the numbers.
 
-The binary is found through `SPINIP_BIN`, then `PATH`.
+The binary is found through `SPINIP_BIN`, then `PATH`; if it is not there,
+the release for this platform is downloaded and its checksum checked, the
+same way the Rust launcher does it.
 
-Requires the spinip CLI **0.2.0 or newer** — that is where the JSON output
-gained its `kind` tag.
+The launcher fetches the CLI of **the same version as the module**, so the two
+cannot drift apart. The JSON it reads gained its `kind` tag in CLI **0.2.0**;
+every version since then works.
 
 ## Versioning
 
