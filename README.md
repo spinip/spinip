@@ -256,11 +256,13 @@ DuckDB has its own rules for an extension file:
 - **The C API version is `v1.2.0`** — the oldest one this extension needs.
   DuckDB accepts any v1.x at or below its own, and the members are only ever
   appended, so the same file keeps working on a newer DuckDB.
-- **The engine has to be built for extensions.** DuckDB's static builds load
-  external extensions only when the `loadable_extensions` capability is linked
-  in (`DUCKDB_CAPABILITIES`); the stock static library does not, and says so:
-  *"Loading external extensions is not supported: this build does not link the
-  loadable_extensions library"*.
+- **The engine has to be linked for extensions.** DuckDB keeps the ability to
+  load external extensions inside the engine, but the *registration* of the
+  built-in ones lives in an archive nothing references — so it has to be
+  linked **whole**, or the linker drops it and the engine says: *"Loading
+  external extensions is not supported: this build does not link the
+  loadable_extensions library"*. That message is about the link, not about the
+  file. See the package's own instructions for the per-platform recipe.
 - **An unsigned local extension needs `allow_unsigned_extensions`** — and it
   has to be set when the database is opened: a later `SET` is refused
   ("Cannot change allow_unsigned_extensions setting while database is
