@@ -526,7 +526,21 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 }
                 if (entry) |e| {
                     if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out, max_body)) |best| {
-                        try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
+                        const base = baselineFromCache(arena, e.baseline);
+                        if (worthPinning(best.throughput_mbps, best.throughput_mbps > 0, if (base) |b| b.mbps else 0, if (base) |b| b.mbps_known else false)) {
+                            try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
+                        } else if (base) |b| {
+                            try sections.append(arena, .{
+                                .kind = .ranking,
+                                .preset = def.name,
+                                .source = "revalidate",
+                                .status = "degraded-recovered",
+                                .scanned_at = now,
+                                .rows = try rowsFromCache(arena, e.results),
+                                .baseline = b,
+                                .note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s) · nothing pinned", .{ b.mbps, best.throughput_mbps }),
+                            });
+                        }
                         for (sections.items[before..]) |sec| try emitter.emit(sec);
                         sections.shrinkRetainingCapacity(before);
                         continue;
@@ -551,8 +565,16 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                     });
                     if (scan.results.len > 0) {
                         const best = scan.results[0];
-                        var ip_buf: [16]u8 = undefined;
-                        try pins.append(arena, try pinEntry(arena, def, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.coloSlice()));
+                        const base_mbps = if (baseline.result) |b| b.throughput_mbps else 0;
+                        const base_known = if (baseline.result) |b| b.bandwidth_known else false;
+                        if (worthPinning(best.throughput_mbps, best.bandwidth_known, base_mbps, base_known)) {
+                            var ip_buf: [16]u8 = undefined;
+                            try pins.append(arena, try pinEntry(arena, def, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.coloSlice()));
+                        } else if (base_known) {
+                            const last = sections.items[sections.items.len - 1];
+                            sections.items[sections.items.len - 1] = last;
+                            sections.items[sections.items.len - 1].note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s) · nothing pinned", .{ base_mbps, best.throughput_mbps });
+                        }
                     }
                 } else |err| {
                     std.debug.print("spinip: scan of {s} failed: {s}\n", .{ def.name, @errorName(err) });
@@ -1170,6 +1192,21 @@ fn revalidatePreset(
 fn parseIp4(text: []const u8) ?[4]u8 {
     const addr = std.Io.net.Ip4Address.parse(text, 0) catch return null;
     return addr.bytes;
+}
+
+/// Whether pinning this edge is justified at all.
+///
+/// A pin trades the resolver's guarantee for measured speed — so it is only
+/// worth making when the measured edge is actually faster than what the
+/// resolver would have handed us. An edge that cannot serve a download is
+/// worse than no pin at all: it would break the site it was meant to speed
+/// up.
+fn worthPinning(best_mbps: f64, best_known: bool, base_mbps: f64, base_known: bool) bool {
+    // No baseline to compare against: we have nothing against it.
+    if (!base_known) return true;
+    // The winner cannot serve a download — pinning it would break the site.
+    if (!best_known) return false;
+    return best_mbps > base_mbps;
 }
 
 /// The dns-default measurement: the first answer DoH returns for `host`,
