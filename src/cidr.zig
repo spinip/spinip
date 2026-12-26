@@ -622,6 +622,10 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "imperva",
+        // The root answers without a body from the edges, so there is no
+        // download to measure. A small fixed file on the same host gives
+        // the measurement something to read.
+        .path = "/robots.txt",
         .host = "imperva.com",
         // my.imperva.com/api/integration/v1/ips. Shared WAF-proxy pools: the edges
         // accept any Imperva-customer SNI, refusals are per-customer config.
@@ -683,6 +687,10 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "github",
+        // The root is refused by some edges: they answer the TLS
+        // handshake and then give no body. A fixed download location on
+        // the same host is what every edge serves.
+        .path = "/spinip/spinip",
         .group = "code",
         .host = "github.com",
         // The `web` section of https://api.github.com/meta — GitHub's own

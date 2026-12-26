@@ -1493,10 +1493,16 @@ fn renderTsvMeta(out: *Io.Writer, s: Section) !void {
 }
 
 /// The bandwidth cell: a number when the download produced bytes, and
-/// "unknown" when the host answered without one.
+/// "??" when the host answered without one. The tree carries the unit with
+/// it; the table has the unit in its header.
 fn mbpsCell(known: bool, mbps: f64, buf: []u8) []const u8 {
-    if (!known) return "unknown";
-    return std.fmt.bufPrint(buf, "{d:.1}", .{mbps}) catch "unknown";
+    if (!known) return "?? Mb/s";
+    return std.fmt.bufPrint(buf, "{d:.1} Mb/s", .{mbps}) catch "?? Mb/s";
+}
+
+fn mbpsCellBare(known: bool, mbps: f64, buf: []u8) []const u8 {
+    if (!known) return "??";
+    return std.fmt.bufPrint(buf, "{d:.1}", .{mbps}) catch "??";
 }
 
 fn ageShort(arena: std.mem.Allocator, at: i64, now: i64) ![]const u8 {
@@ -1575,10 +1581,10 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                     const status: []const u8 = if (r.http > 0) try std.fmt.allocPrint(arena, "{d}", .{r.http}) else "-";
                     if (s.is_domain) {
                         var mbps_buf: [32]u8 = undefined;
-                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), status, if (r.cdn.len > 0) r.cdn else "-", r.colo });
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, mbpsCellBare(r.mbps_known, r.mbps, mbps_buf[0..]), status, if (r.cdn.len > 0) r.cdn else "-", r.colo });
                     } else {
                         var mbps_buf: [32]u8 = undefined;
-                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), status, r.colo });
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, mbpsCellBare(r.mbps_known, r.mbps, mbps_buf[0..]), status, r.colo });
                     }
                 }
                 if (verbosity != .full and s.rows.len > shown) {
@@ -1588,10 +1594,10 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                     const bstatus: []const u8 = if (b.http > 0) try std.fmt.allocPrint(arena, "{d}", .{b.http}) else "-";
                     if (s.is_domain) {
                         var mbps_buf: [32]u8 = undefined;
-                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s:<11} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), bstatus, if (b.cdn.len > 0) b.cdn else "-", b.colo });
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s:<11} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, mbpsCellBare(b.mbps_known, b.mbps, mbps_buf[0..]), bstatus, if (b.cdn.len > 0) b.cdn else "-", b.colo });
                     } else {
                         var mbps_buf: [32]u8 = undefined;
-                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), bstatus, b.colo });
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, mbpsCellBare(b.mbps_known, b.mbps, mbps_buf[0..]), bstatus, b.colo });
                     }
                 }
                 for (s.failures) |f| {
@@ -1651,17 +1657,17 @@ fn renderTree(out: *Io.Writer, s: Section) !void {
         if (has_dns and i + 1 == leaves) {
             const b = s.baseline.?;
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>7}Mb/s {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo });
+            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>10} {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo });
         } else if (i == 0) {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>7}Mb/s {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>10} {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         } else {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>7}Mb/s {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
+            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>10} {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         }
