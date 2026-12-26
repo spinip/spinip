@@ -186,9 +186,60 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
         }
     }
 
+    // The addresses are the promise; the note is the measurement behind
+    // them, and it moves every run. Two runs that want the same addresses
+    // leave the file alone — no rewrite, no mtime change, no sudo prompt.
+    if (try pinsUnchanged(arena, entries, content, span)) {
+        return .{ .new_content = content, .changed = false };
+    }
+
     const block = try renderBlock(arena, entries, preserved.items, eol, added_newline);
     const new_content = try splice(arena, content, span, block, added_newline);
     return .{ .new_content = new_content, .changed = !std.mem.eql(u8, new_content, content) };
+}
+
+/// Is every pin this run wants already written with the same address, and
+/// is every pin in the block one this run wants? Only then has nothing
+/// changed — the note may differ, and that is not a change of the promise.
+fn pinsUnchanged(arena: std.mem.Allocator, entries: []const Entry, content: []const u8, span: ?Span) !bool {
+    _ = arena;
+    const s = span orelse return false;
+    var have: usize = 0;
+    var it = std.mem.splitScalar(u8, content[s.start..s.end], '\n');
+    while (it.next()) |line| {
+        if (isBlockMarker(line)) continue;
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0) continue;
+        const pin = parsePin(t) orelse continue;
+        have += 1;
+        var found = false;
+        for (entries) |e| {
+            if (std.mem.eql(u8, pin.owner, e.owner) and
+                std.mem.eql(u8, pin.ip, e.ip) and
+                std.mem.eql(u8, pin.host, e.host))
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    if (have != entries.len) return false;
+    return true;
+}
+
+/// One line of the block, read back: the address, the name and the owner.
+const Pin = struct { ip: []const u8, host: []const u8, owner: []const u8 };
+
+fn parsePin(line: []const u8) ?Pin {
+    const owner = ownerOf(line) orelse return null;
+    // The address and the name come before the tag: "1.2.3.4  host  # spinip:owner ..."
+    const at = std.mem.indexOf(u8, line, "spinip:") orelse return null;
+    const head = std.mem.trim(u8, line[0..at], " \t");
+    var fields = std.mem.tokenizeAny(u8, head, " \t");
+    const ip = fields.next() orelse return null;
+    const host = fields.next() orelse return null;
+    return .{ .ip = ip, .host = host, .owner = owner };
 }
 
 /// The `spinip:<owner>` token tagging a block line, or null for foreign lines.
