@@ -1664,17 +1664,17 @@ fn renderTree(out: *Io.Writer, s: Section) !void {
         if (has_dns and i + 1 == leaves) {
             const b = s.baseline.?;
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>10} {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo });
+            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>10} {s}{s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo, if (b.mbps_known) "" else "  · 这台下不了东西" });
         } else if (i == 0) {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>10} {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, if (r.mbps_known) "" else "  · 这台下不了东西" });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         } else {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>10} {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
+            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, if (r.mbps_known) "" else "  · 这台下不了东西" });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         }
