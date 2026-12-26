@@ -136,6 +136,10 @@ pub const Preset = struct {
     group: []const u8 = "cdn",
     /// SNI/Host used when probing this provider's ranges.
     host: []const u8,
+    /// The path the download goes to. "/" is the default; a provider whose
+    /// root answers without a body needs a path that carries bytes, or its
+    /// bandwidth cannot be measured at all.
+    path: []const u8 = "/",
     cidrs: []const []const u8,
     /// Overrides --concurrency when the provider's candidates are scattered
     /// single hosts: a 128-wide SYN burst to non-anycast ranges gets dropped
@@ -630,6 +634,9 @@ pub const presets = [_]Preset{
     .{
         .name = "cachefly",
         .host = "cachefly.cachefly.net",
+        // The root answers 200 with no body at all — the only path that
+        // carries bytes, so the download can be measured.
+        .path = "/index.html",
         // cachefly.cachefly.net/ips/cdn.txt. www.cachefly.com resolves outside
         // these ranges, so the download host is the feed host itself.
         .cidrs = &.{

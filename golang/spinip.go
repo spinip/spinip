@@ -55,7 +55,9 @@ type Row struct {
 	TLSms  float64 `json:"tls_ms"`
 	TTFBms float64 `json:"ttfb_ms"`
 	// Mbits is throughput in megabits per second — Mb/s, not MB/s.
-	Mbits float64 `json:"mbps"`
+	// Mbits is nil when the host answered without a body: there was
+	// nothing to measure, which is not zero.
+	Mbits *float64 `json:"mbps"`
 	Colo  string  `json:"colo"`
 	HTTP  int     `json:"http"`
 	CDN   string  `json:"cdn"`
@@ -67,7 +69,7 @@ type Baseline struct {
 	IP     string  `json:"ip"`
 	TLSms  float64 `json:"tls_ms"`
 	TTFBms float64 `json:"ttfb_ms"`
-	Mbits  float64 `json:"mbps"`
+	Mbits  *float64 `json:"mbps"`
 	Colo   string  `json:"colo"`
 	HTTP   int     `json:"http"`
 	// CDN is which provider's published range the resolver's answer falls in.
@@ -122,10 +124,11 @@ func (s Section) Best() *Row {
 // The second value is false when there is no baseline to compare against.
 func (s Section) Gain() (float64, bool) {
 	best := s.Best()
-	if best == nil || s.Baseline == nil || s.Baseline.Mbits <= 0 {
+	if best == nil || s.Baseline == nil || s.Baseline.Mbits == nil || *s.Baseline.Mbits <= 0 ||
+		best.Mbits == nil {
 		return 0, false
 	}
-	return best.Mbits / s.Baseline.Mbits, true
+	return *best.Mbits / *s.Baseline.Mbits, true
 }
 
 // Client talks to one spinip binary.

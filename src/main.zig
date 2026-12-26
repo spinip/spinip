@@ -1032,7 +1032,7 @@ fn scanPreset(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr
         const cidrs = try cidr.parseAll(arena, def.cidrs);
         break :blk try cidr.sample(arena, cidrs, &rng);
     };
-    const results = try prober.run(init.io, arena, ips, def.host, "/", def.concurrency orelse concurrency, out, max_body, null);
+    const results = try prober.run(init.io, arena, ips, def.host, def.path, def.concurrency orelse concurrency, out, max_body, null);
     return .{ .probed = ips.len, .results = results };
 }
 
@@ -1100,7 +1100,7 @@ fn revalidatePreset(
         const ip = parseIp4(r.ip) orelse continue;
         const ms = prober.verifyProbe(init.io, arena, ip, def.host) orelse continue;
         if (ms > limit) continue;
-        const m = prober.measureOne(init.io, arena, ip, def.host, "/", max_body) orelse continue;
+        const m = prober.measureOne(init.io, arena, ip, def.host, def.path, max_body) orelse continue;
         probed[probed_n] = m;
         probed_ranks[probed_n] = rank;
         probed_n += 1;
@@ -1260,6 +1260,9 @@ const Row = struct {
     tls_ms: f64,
     ttfb_ms: f64,
     mbps: f64,
+    /// False when the download produced no bytes: the host answered, but
+    /// there was nothing to measure — which is not the same as zero.
+    mbps_known: bool = true,
     colo: []const u8,
     /// Which preset table this edge belongs to (domain rankings only).
     cdn: []const u8 = "",
@@ -1273,6 +1276,7 @@ const Baseline = struct {
     ip: []const u8,
     tls_ms: f64,
     ttfb_ms: f64,
+    mbps_known: bool = true,
     mbps: f64,
     colo: []const u8,
     http: u16 = 0,
@@ -1359,6 +1363,7 @@ fn rowsFromScan(arena: std.mem.Allocator, results: []const prober.Result) ![]Row
             .tls_ms = r.tls_ms,
             .ttfb_ms = r.ttfb_ms,
             .mbps = r.throughput_mbps,
+            .mbps_known = r.bandwidth_known,
             .colo = try arena.dupe(u8, r.coloSlice()),
             .http = r.http_status,
         };
@@ -1375,6 +1380,7 @@ fn rowsFromCache(arena: std.mem.Allocator, results: []const cache.ProbeResult) !
             .tls_ms = r.tls_ms,
             .ttfb_ms = r.ttfb_ms,
             .mbps = r.throughput_mbps,
+            .mbps_known = r.throughput_mbps > 0,
             .colo = r.colo,
             .http = r.http_status,
         };
@@ -1486,6 +1492,13 @@ fn renderTsvMeta(out: *Io.Writer, s: Section) !void {
     }
 }
 
+/// The bandwidth cell: a number when the download produced bytes, and
+/// "unknown" when the host answered without one.
+fn mbpsCell(known: bool, mbps: f64, buf: []u8) []const u8 {
+    if (!known) return "unknown";
+    return std.fmt.bufPrint(buf, "{d:.1}", .{mbps}) catch "unknown";
+}
+
 fn ageShort(arena: std.mem.Allocator, at: i64, now: i64) ![]const u8 {
     const s = now - at;
     if (s < 60) return "just now";
@@ -1561,9 +1574,11 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                 for (s.rows[0..shown]) |r| {
                     const status: []const u8 = if (r.http > 0) try std.fmt.allocPrint(arena, "{d}", .{r.http}) else "-";
                     if (s.is_domain) {
-                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, status, if (r.cdn.len > 0) r.cdn else "-", r.colo });
+                        var mbps_buf: [32]u8 = undefined;
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s:<11} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), status, if (r.cdn.len > 0) r.cdn else "-", r.colo });
                     } else {
-                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, r.mbps, status, r.colo });
+                        var mbps_buf: [32]u8 = undefined;
+                        try out.print("  {d:<3} {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s}\n", .{ r.rank, r.ip, r.tls_ms, r.ttfb_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), status, r.colo });
                     }
                 }
                 if (verbosity != .full and s.rows.len > shown) {
@@ -1572,9 +1587,11 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
                 if (s.baseline) |b| {
                     const bstatus: []const u8 = if (b.http > 0) try std.fmt.allocPrint(arena, "{d}", .{b.http}) else "-";
                     if (s.is_domain) {
-                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s:<11} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, bstatus, if (b.cdn.len > 0) b.cdn else "-", b.colo });
+                        var mbps_buf: [32]u8 = undefined;
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s:<11} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), bstatus, if (b.cdn.len > 0) b.cdn else "-", b.colo });
                     } else {
-                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {d:>8.1}  {s:<5} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, b.mbps, bstatus, b.colo });
+                        var mbps_buf: [32]u8 = undefined;
+                        try out.print("  \x1b[2mdns {s:<16} {d:>8.1} {d:>8.1} {s:>8}  {s:<5} {s}\x1b[0m\n", .{ b.ip, b.tls_ms, b.ttfb_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), bstatus, b.colo });
                     }
                 }
                 for (s.failures) |f| {
@@ -1633,15 +1650,18 @@ fn renderTree(out: *Io.Writer, s: Section) !void {
         const branch: []const u8 = if (i + 1 == leaves) "└─" else "├─";
         if (has_dns and i + 1 == leaves) {
             const b = s.baseline.?;
-            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {d:>6.1}Mb/s {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, b.mbps, b.colo });
+            var mbps_buf: [32]u8 = undefined;
+            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>7}Mb/s {s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo });
         } else if (i == 0) {
             const r = s.rows[i];
-            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {d:>6.1}Mb/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
+            var mbps_buf: [32]u8 = undefined;
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>7}Mb/s {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         } else {
             const r = s.rows[i];
-            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {d:>6.1}Mb/s {s}", .{ branch, r.ip, r.tls_ms, r.mbps, r.colo });
+            var mbps_buf: [32]u8 = undefined;
+            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>7}Mb/s {s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         }
@@ -1802,8 +1822,8 @@ fn renderYml(arena: std.mem.Allocator, out: *Io.Writer, sections: []const Sectio
     }
 }
 
-const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
-const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
+const RankRowJson = struct { rank: usize, ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: ?f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
+const BaselineJson = struct { ip: []const u8, tls_ms: f64, ttfb_ms: f64, mbps: ?f64, colo: []const u8, http: u16, cdn: ?[]const u8 = null };
 const FailureJson = struct { ip: []const u8, stage: []const u8, reason: []const u8 };
 const CdnJson = struct { name: []const u8, count: usize };
 const PinJson = struct { owner: []const u8, ip: []const u8, host: []const u8 };
@@ -1817,7 +1837,7 @@ fn renderJsonSection(arena: std.mem.Allocator, out: *Io.Writer, sections: []cons
             .ranking => {
                 const rows = try arena.alloc(RankRowJson, s.rows.len);
                 for (s.rows, 0..) |r, j| {
-                    rows[j] = .{ .rank = r.rank, .ip = r.ip, .tls_ms = r.tls_ms, .ttfb_ms = r.ttfb_ms, .mbps = r.mbps, .colo = r.colo, .http = r.http, .cdn = if (s.is_domain and r.cdn.len > 0) r.cdn else null };
+                    rows[j] = .{ .rank = r.rank, .ip = r.ip, .tls_ms = r.tls_ms, .ttfb_ms = r.ttfb_ms, .mbps = if (r.mbps_known) r.mbps else null, .colo = r.colo, .http = r.http, .cdn = if (s.is_domain and r.cdn.len > 0) r.cdn else null };
                 }
                 try std.json.Stringify.value(.{
                     .kind = "ranking",

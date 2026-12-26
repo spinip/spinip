@@ -39,6 +39,10 @@ pub const Result = struct {
     tls_ms: f64 = 0,
     ttfb_ms: f64 = 0,
     throughput_mbps: f64 = 0,
+    /// Whether the download produced bytes at all. A host that answers
+    /// without a body (403, a redirect, an empty 200) has no bandwidth to
+    /// report — which is not the same as zero.
+    bandwidth_known: bool = false,
     colo: [16]u8 = @splat(0),
     /// Status-line code; 0 = the answer never got far enough to have one.
     http_status: u16 = 0,
@@ -509,6 +513,7 @@ fn httpProbe(io: Io, arena: std.mem.Allocator, in: L2, host: []const u8, path: [
         const dl_s = elapsedMs(fb, t_end) / 1000.0;
         if (dl_s > 0.001 and body_bytes > 0) {
             res.throughput_mbps = (@as(f64, @floatFromInt(body_bytes)) * 8.0 / 1_000_000.0) / dl_s;
+            res.bandwidth_known = true;
         }
     }
     parseColo(headers.items, &res.colo);

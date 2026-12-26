@@ -12,7 +12,7 @@
 //! for section in client.check(&["github"])? {
 //!     if section.kind == "ranking" {
 //!         if let Some(best) = section.rows.first() {
-//!             println!("{} → {} at {:.1} Mb/s", section.preset, best.ip, best.mbps);
+//!             println!("{} → {} at {:.1} Mb/s", section.preset, best.ip, best.mbps.unwrap_or(0.0));
 //!         }
 //!     }
 //! }
@@ -74,8 +74,9 @@ pub struct Row {
     #[serde(default)]
     pub ttfb_ms: f64,
     /// Throughput in megabits per second — the unit is Mb/s, not MB/s.
-    #[serde(default)]
-    pub mbps: f64,
+    /// `None` when the host answered without a body: there was nothing to
+    /// measure, which is not zero.
+    pub mbps: Option<f64>,
     #[serde(default)]
     pub colo: String,
     #[serde(default)]
@@ -94,7 +95,9 @@ pub struct Baseline {
     #[serde(default)]
     pub ttfb_ms: f64,
     #[serde(default)]
-    pub mbps: f64,
+    /// The measured bandwidth in Mb/s. `None` when the host answered
+    /// without a body — there was nothing to measure, which is not zero.
+    pub mbps: Option<f64>,
     #[serde(default)]
     pub colo: String,
     #[serde(default)]
@@ -192,10 +195,12 @@ impl Section {
     pub fn gain(&self) -> Option<f64> {
         let base = self.baseline.as_ref()?;
         let best = self.best()?;
-        if base.mbps <= 0.0 {
+        let base_mbps = base.mbps?;
+        let best_mbps = best.mbps?;
+        if (base_mbps <= 0.0) {
             return None;
         }
-        Some(best.mbps / base.mbps)
+        Some(best_mbps / base_mbps)
     }
 }
 

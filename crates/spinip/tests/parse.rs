@@ -63,9 +63,9 @@ fn the_fastest_row_comes_first_with_its_baseline() {
     let best = ranking.best().expect("a best row");
     assert_eq!(best.ip, "20.247.166.65");
     assert_eq!(best.rank, 1);
-    assert_eq!(best.mbps, 11.2);
+    assert_eq!(best.mbps, Some(11.2));
     let baseline = ranking.baseline.as_ref().expect("a baseline");
-    assert_eq!(baseline.mbps, 8.0);
+    assert_eq!(baseline.mbps, Some(8.0));
 }
 
 #[test]
