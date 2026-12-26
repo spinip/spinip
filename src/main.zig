@@ -1157,7 +1157,12 @@ fn revalidatePreset(
             .scanned_at = now,
             .rows = try rowsFromCache(arena, refreshed.results),
             .baseline = baselineFromCache(arena, refreshed.baseline),
-            .note = try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms, {d:.1} Mb/s re-measured) · ranking updated", .{ best.ip, results[0].ip, results[0].tls_ms, results[0].throughput_mbps }),
+            // The re-measurement may not have found a body to download: say
+            // so, instead of printing a bandwidth of zero.
+            .note = if (results[0].throughput_mbps > 0)
+                try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms, {d:.1} Mb/s re-measured) · ranking updated", .{ best.ip, results[0].ip, results[0].tls_ms, results[0].throughput_mbps })
+            else
+                try std.fmt.allocPrint(arena, "best {s} degraded · recovered with {s} ({d:.0} ms, no bandwidth re-measured) · ranking is by handshake latency", .{ best.ip, results[0].ip, results[0].tls_ms }),
         });
         return refreshed.results[0];
 }
