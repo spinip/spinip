@@ -23,7 +23,8 @@ const usage =
     \\  spinip test <domain|url>...   speedtest a site: DoH-resolve it, find which CDNs serve it, rank the answer's edges
     \\                                a URL with a path downloads that path, so bandwidth is measurable
     \\  spinip site                  list the built-in site library: known hosts and a probe path that returns bytes
-    \\  spinip apply                 pin the winners into /etc/hosts (the only sudo step)
+    \\  spinip apply <hostname>...  pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
+    \\  spinip apply                 re-measure the hostnames already pinned and refresh their pins
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
@@ -70,10 +71,13 @@ const usage =
     \\host, measured with the same funnel, so pinned-vs-default reads as a
     \\direct row comparison.
     \\
-    \\`apply` pins the best IP per preset into /etc/hosts between spinip
-    \\markers; everything outside the markers is left untouched. The write
-    \\goes through sudo only for that one file, and `spinip clean` removes
-    \\the block and restores the file.
+    \\`apply` pins a hostname: the edge is written against the name you
+    \\asked for, so the speed that was measured lands on the traffic you
+    \\actually make. A provider's own site is not a pin target —
+    \\`spinip check <provider>` measures a provider instead. The pins go
+    \\into /etc/hosts between spinip markers; everything outside the
+    \\markers is left untouched. The write goes through sudo only for that
+    \\one file, and `spinip clean` removes the block and restores the file.
     \\
     \\`service start` registers a launchd daemon (macOS), systemd timer
     \\(Linux) or scheduled task (Windows) that runs `spinip apply` every 6 h
@@ -480,7 +484,184 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             try emitter.emit(.{ .kind = .status, .phase = "test", .outcome = "measured" });
             try emitter.done();
         },
-        .apply, .check => {
+        .apply => {
+            // A hosts entry speaks about exactly one name. Pinning a
+            // provider's own site (speed.cloudflare.com) says nothing about
+            // the site the reader visits, so the pin target is a hostname —
+            // the one whose traffic should get faster.
+            var discard_buf: [256]u8 = undefined;
+            var discarding: Io.Writer.Discarding = .init(&discard_buf);
+            const probe_out = if (verbosity == .full) (if (human) out else err_out) else &discarding.writer;
+            const now = cache.nowSeconds(init.io);
+            var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
+            var pins: std.ArrayList(atomic.Entry) = .empty;
+
+            // Named hosts first; with no name, the hostnames already pinned
+            // are re-measured — that is what a scheduled run does.
+            var targets: std.ArrayList([]const u8) = .empty;
+            for (parsed.domainSlice()) |host| try targets.append(arena, host);
+            if (targets.items.len == 0) {
+                const existing = atomic.listPins(init.io, arena) catch &[_]atomic.Entry{};
+                for (existing) |p| {
+                    // A pin of a provider's own site is left alone: it is
+                    // not a hostname anybody asked for.
+                    if (isProviderName(p.owner)) continue;
+                    try targets.append(arena, p.host);
+                }
+            }
+            if (targets.items.len == 0) {
+                try emitter.emit(.{
+                    .kind = .status,
+                    .phase = "hosts",
+                    .outcome = "untouched",
+                    .note = "nothing pinned yet — name a host: spinip apply github.com",
+                });
+                try emitter.done();
+                return 0;
+            }
+
+            for (targets.items) |host| {
+                const path = resolvePath(host, host);
+                var candidates: std.ArrayList([4]u8) = .empty;
+                // A config can name the addresses for this hostname itself:
+                // then that list is the whole pool, and the resolver is not
+                // asked anything.
+                var configured = false;
+                var resolved: usize = 0;
+                var dns_default: ?[4]u8 = null;
+                if (cfg.findHost(host)) |e| {
+                    for (e.ips) |ip| try candidates.append(arena, ip);
+                    configured = true;
+                } else {
+                    try probe_out.print("spinip: resolving {s} over DoH...\n", .{host});
+                    const res = doh.resolveDomain(init.io, arena, host, probe_out) catch |err| {
+                        try emitter.emit(.{
+                            .kind = .ranking,
+                            .preset = host,
+                            .path = path,
+                            .source = "doh",
+                            .status = "failed",
+                            .scanned_at = now,
+                            .is_domain = true,
+                            .note = try std.fmt.allocPrint(arena, "resolution failed ({s})", .{@errorName(err)}),
+                        });
+                        continue;
+                    };
+                    resolved = res.ips.len;
+                    dns_default = res.ips[0];
+                    for (res.ips) |ip| try candidates.append(arena, ip);
+                    // The provider edges that carry this host join the pool:
+                    // a pin is only worth writing when the edge answers for
+                    // the name being pinned, and a provider's edge pool is
+                    // bigger than the four addresses a resolver hands out.
+                    const serving = try servingProviders(init, arena, host, path);
+                    for (serving) |pname| {
+                        const def = cidr.findPreset(pname) orelse continue;
+                        for (try providerEdges(init, arena, def, probe_out, concurrency, max_body)) |ip| try candidates.append(arena, ip);
+                    }
+                }
+                var dead: std.ArrayList(prober.Dead) = .empty;
+                const results = prober.run(init.io, arena, candidates.items, host, path, @min(concurrency, 32), probe_out, max_body, &dead) catch |err| {
+                    try emitter.emit(.{
+                        .kind = .ranking,
+                        .preset = host,
+                        .path = path,
+                        .source = "doh",
+                        .status = "failed",
+                        .scanned_at = now,
+                        .probed = candidates.items.len,
+                        .resolved = resolved,
+                        .is_domain = true,
+                        .note = try std.fmt.allocPrint(arena, "probe failed ({s})", .{@errorName(err)}),
+                    });
+                    continue;
+                };
+                // The dns default is the resolver's own first answer, measured
+                // the same way as the candidates: the pin is worth writing
+                // only when a measured edge beats it. A configured pool has
+                // no resolver behind it, so there is no default to beat.
+                var baseline: ?prober.Result = null;
+                if (dns_default) |ip0| {
+                    for (results) |r| {
+                        if (std.mem.eql(u8, &r.ip, &ip0)) {
+                            baseline = r;
+                            break;
+                        }
+                    }
+                    if (baseline == null) baseline = prober.measureOne(init.io, arena, ip0, host, path, max_body);
+                }
+                const rows = try rowsFromScan(arena, results);
+                const base = baselineFromResult(arena, baseline);
+
+                var note: []const u8 = (try bandwidthNote(arena, rows)) orelse "";
+                var entry: ?atomic.Entry = null;
+                if (results.len > 0) {
+                    const best = results[0];
+                    if (worthPinningHost(best, baseline, results)) {
+                        var ip_buf: [16]u8 = undefined;
+                        entry = try hostPinEntry(arena, host, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.bandwidth_known, best.coloSlice());
+                    } else {
+                        note = try joinNotes(arena, &[_][]const u8{
+                            "the pool is even — every edge measures the same, so a pin would change nothing",
+                            note,
+                        });
+                    }
+                }
+                if (entry) |e| try pins.append(arena, e);
+                try emitter.emit(.{
+                    .kind = .ranking,
+                    .preset = host,
+                    .path = path,
+                    .source = if (configured) "config" else "doh",
+                    .scanned_at = now,
+                    .probed = candidates.items.len,
+                    .resolved = resolved,
+                    .rows = rows,
+                    .baseline = base,
+                    .is_domain = true,
+                    .note = note,
+                });
+            }
+
+            // The pins of a provider's own site are gone with the model
+            // that made them: they carried no traffic, and a name must not
+            // carry two addresses.
+            var drop: std.ArrayList([]const u8) = .empty;
+            for (&cidr.presets) |*p| try drop.append(arena, p.name);
+            var dropped: usize = 0;
+            for (atomic.listPins(init.io, arena) catch &[_]atomic.Entry{}) |p| {
+                if (isProviderName(p.owner)) dropped += 1;
+            }
+
+            if (pins.items.len == 0) {
+                try emitter.emit(.{ .kind = .status, .phase = "hosts", .outcome = "untouched" });
+            } else {
+                const outcome = atomic.writeHostsDropping(init.io, arena, pins.items, init.environ_map.get("HOME"), drop.items) catch |err| {
+                    std.debug.print("spinip: writing {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
+                    return 1;
+                };
+                var note: []const u8 = "";
+                if (outcome == .written and flush.flush(init.io, arena)) note = "resolver cache flushed";
+                if (dropped > 0) {
+                    note = try joinNotes(arena, &[_][]const u8{
+                        note,
+                        try std.fmt.allocPrint(arena, "{d} pin(s) of a provider's own site removed — a hosts entry speaks about one name, and those carried no traffic", .{dropped}),
+                    });
+                }
+                try emitter.emit(.{
+                    .kind = .hosts,
+                    .phase = "hosts",
+                    .outcome = switch (outcome) {
+                        .written => "written",
+                        .unchanged => "unchanged",
+                    },
+                    .pins = pins.items,
+                    .note = note,
+                });
+            }
+            try emitter.done();
+        },
+        .check => {
 
             const targets = targetsFor(arena, parsed.presetSlice(), cfg);
 
@@ -499,7 +680,6 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
 
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
             var sections: std.ArrayList(Section) = .empty;
-            var pins: std.ArrayList(atomic.Entry) = .empty;
 
             // Per preset, in table order: a cached ranking is verified, not
             // trusted — one handshake against the cached best decides
@@ -527,19 +707,19 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 if (entry) |e| {
                     if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out, max_body)) |best| {
                         const base = baselineFromCache(arena, e.baseline);
-                        if (worthPinning(best.throughput_mbps, best.throughput_mbps > 0, if (base) |b| b.mbps else 0, if (base) |b| b.mbps_known else false)) {
-                            try pins.append(arena, try pinEntry(arena, def, best.ip, best.tls_ms, best.throughput_mbps, best.colo));
-                        } else if (base) |b| {
-                            try sections.append(arena, .{
-                                .kind = .ranking,
-                                .preset = def.name,
-                                .source = "revalidate",
-                                .status = "degraded-recovered",
-                                .scanned_at = now,
-                                .rows = try rowsFromCache(arena, e.results),
-                                .baseline = b,
-                                .note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s) · nothing pinned", .{ b.mbps, best.throughput_mbps }),
-                            });
+                        if (!worthPinning(best.throughput_mbps, best.throughput_mbps > 0, if (base) |b| b.mbps else 0, if (base) |b| b.mbps_known else false)) {
+                            if (base) |b| {
+                                try sections.append(arena, .{
+                                    .kind = .ranking,
+                                    .preset = def.name,
+                                    .source = "revalidate",
+                                    .status = "degraded-recovered",
+                                    .scanned_at = now,
+                                    .rows = try rowsFromCache(arena, e.results),
+                                    .baseline = b,
+                                    .note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s)", .{ b.mbps, best.throughput_mbps }),
+                                });
+                            }
                         }
                         for (sections.items[before..]) |sec| try emitter.emit(sec);
                         sections.shrinkRetainingCapacity(before);
@@ -550,30 +730,27 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                     const key = try std.fmt.allocPrint(arena, "preset:{s}{s}", .{ def.name, key_suffix });
                     const baseline = measureBaseline(init, arena, def.host, probe_out, max_body);
                     if (!no_cache) saveScan(init, arena, key, scan.results, baseline.result, &.{});
+                    const rows = try rowsFromScan(arena, scan.results);
                     try sections.append(arena, .{
                         .kind = .ranking,
                         .preset = def.name,
+                        .path = def.path,
                         .source = "scan",
                         .scanned_at = now,
                         .probed = scan.probed,
-                        .rows = try rowsFromScan(arena, scan.results),
+                        .rows = rows,
                         .baseline = baselineFromResult(arena, baseline.result),
                         .note = if (baseline.result == null and baseline.reason.len > 0)
                             try std.fmt.allocPrint(arena, "no dns baseline · {s} · nothing to compare against", .{baseline.reason})
                         else
-                            "",
+                            (try bandwidthNote(arena, rows)) orelse "",
                     });
                     if (scan.results.len > 0) {
                         const best = scan.results[0];
                         const base_mbps = if (baseline.result) |b| b.throughput_mbps else 0;
                         const base_known = if (baseline.result) |b| b.bandwidth_known else false;
-                        if (worthPinning(best.throughput_mbps, best.bandwidth_known, base_mbps, base_known)) {
-                            var ip_buf: [16]u8 = undefined;
-                            try pins.append(arena, try pinEntry(arena, def, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.coloSlice()));
-                        } else if (base_known) {
-                            const last = sections.items[sections.items.len - 1];
-                            sections.items[sections.items.len - 1] = last;
-                            sections.items[sections.items.len - 1].note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s) · nothing pinned", .{ base_mbps, best.throughput_mbps });
+                        if (!worthPinning(best.throughput_mbps, best.bandwidth_known, base_mbps, base_known) and base_known) {
+                            sections.items[sections.items.len - 1].note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s)", .{ base_mbps, best.throughput_mbps });
                         }
                     }
                 } else |err| {
@@ -604,22 +781,7 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 sections.shrinkRetainingCapacity(before);
             }
 
-            if (action == .check) {
-                try emitter.emit(.{ .kind = .status, .phase = "check", .outcome = "untouched" });
-            } else if (pins.items.len == 0) {
-                try emitter.emit(.{ .kind = .status, .phase = "hosts", .outcome = "untouched" });
-            } else {
-                const outcome = atomic.writeHosts(init.io, arena, pins.items, init.environ_map.get("HOME")) catch |err| {
-                    std.debug.print("spinip: writing {s} failed: {s}\n", .{ atomic.hosts_path, @errorName(err) });
-                    return 1;
-                };
-                var note: []const u8 = "";
-                if (outcome == .written and flush.flush(init.io, arena)) note = "resolver cache flushed";
-                try emitter.emit(.{ .kind = .hosts, .phase = "hosts", .outcome = switch (outcome) {
-                    .written => "written",
-                    .unchanged => "unchanged",
-                }, .pins = pins.items, .note = note });
-            }
+            try emitter.emit(.{ .kind = .status, .phase = "check", .outcome = "untouched" });
 
             try emitter.done();
         },
@@ -717,6 +879,7 @@ fn resolvePath(arg: []const u8, host: []const u8) []const u8 {
     const typed = pathOf(arg);
     if (!std.mem.eql(u8, typed, "/")) return typed;
     if (sites.findByHost(host)) |site| return site.path;
+    if (cidr.pathForHost(host)) |p| return p;
     return "/";
 }
 
@@ -923,9 +1086,12 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
     // bare domain arrives with Milestone 3.
     if (p.n_domains > 0) {
         if (p.action == .info or p.action == .check) p.action = .@"test";
-        if (p.action == .apply)
-            return missing(errors, &p, "pinning a bare domain arrives with Milestone 3 — `spinip test <domain>` meanwhile\n", .{});
     }
+    // apply pins a hostname: a hosts entry speaks about exactly one name,
+    // so a provider is not something it can pin. Measuring a provider is
+    // `check`'s job.
+    if (p.action == .apply and p.n_presets > 0)
+        return missing(errors, &p, "apply pins a hostname, not a provider — `spinip check {s}` measures one\n", .{p.presets[0]});
     if (p.action == .@"test" and p.n_domains == 0)
         return missing(errors, &p, "test needs at least one domain, e.g. `spinip test github.com`\n", .{});
     // --prefer narrows a domain test's race; everywhere else it has nothing
@@ -1031,6 +1197,71 @@ fn membershipWorker(sh: *MembershipShared, idx: usize) void {
         }
     }
     sh.slots[idx] = if (serves) true else if (refused) false else null;
+}
+
+/// The providers that carry this host, asked one by one. The verdict comes
+/// from an SNI probe against a provider's edges: a CDN that does not carry
+/// the name either refuses the handshake or answers with its
+/// unknown-domain page.
+fn servingProviders(init: std.process.Init, arena: std.mem.Allocator, host: []const u8, path: []const u8) ![]const []const u8 {
+    const home = init.environ_map.get("HOME");
+    var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
+    defer if (home_dir) |*d| d.close(init.io);
+
+    var slots: [cidr.presets.len]?bool = undefined;
+    @memset(&slots, null);
+    var domain_cache: []const cache.ProbeResult = &.{};
+    if (home_dir) |hd| {
+        const dkey = try std.fmt.allocPrint(arena, "domain:{s}{s}", .{ host, if (std.mem.eql(u8, path, "/")) "" else path });
+        if (cache.loadAny(init.io, arena, hd, dkey) catch null) |e| domain_cache = e.results;
+    }
+    var sh = MembershipShared{
+        .io = init.io,
+        .domain = host,
+        .slots = &slots,
+        .home_dir = home_dir,
+        .domain_results = domain_cache,
+    };
+    var threads: [cidr.presets.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..cidr.presets.len) |pi| {
+        threads[pi] = std.Thread.spawn(.{}, membershipWorker, .{ &sh, pi }) catch break;
+        spawned += 1;
+    }
+    for (0..cidr.presets.len) |pi| {
+        if (pi < spawned) threads[pi].join() else membershipWorker(&sh, pi);
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (&cidr.presets, 0..) |*p, pi| {
+        if (slots[pi] orelse false) try out.append(arena, p.name);
+    }
+    return out.items;
+}
+
+/// The edges of one provider, ranked: its cached best when the cache is
+/// fresh, a fresh sweep of its published ranges when it is not. These are
+/// the candidates a hostname is raced against — the resolver only ever
+/// hands out a handful of them.
+fn providerEdges(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, probe_out: *Io.Writer, concurrency: u16, max_body: u64) ![]const [4]u8 {
+    const home = init.environ_map.get("HOME");
+    var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
+    defer if (home_dir) |*d| d.close(init.io);
+
+    const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
+    var out: std.ArrayList([4]u8) = .empty;
+    if (home_dir) |hd| {
+        if (cache.load(init.io, arena, hd, key) catch null) |e| {
+            for (e.results[0..@min(e.results.len, 8)]) |r| {
+                if (parseIp4(r.ip)) |ip| try out.append(arena, ip);
+            }
+        }
+    }
+    if (out.items.len == 0) {
+        const scan = try scanPreset(init, arena, def, null, concurrency, probe_out, max_body);
+        if (home_dir != null) saveScan(init, arena, key, scan.results, null, &.{});
+        for (scan.results[0..@min(scan.results.len, 8)]) |r| try out.append(arena, r.ip);
+    }
+    return out.items;
 }
 
 /// A short digest of what a run measures: the host and the candidate
@@ -1209,6 +1440,40 @@ fn worthPinning(best_mbps: f64, best_known: bool, base_mbps: f64, base_known: bo
     return best_mbps > base_mbps;
 }
 
+/// Is this the name of a provider in the built-in table?
+fn isProviderName(name: []const u8) bool {
+    for (&cidr.presets) |*p| {
+        if (std.mem.eql(u8, p.name, name)) return true;
+    }
+    return false;
+}
+
+/// Is the measured edge worth pinning for this host?
+///
+/// The bar is the resolver's own answer: a pin that is worse than what
+/// DNS hands out is not a win. But DNS hands out a *pool* — without a pin,
+/// a rotation may drop the reader on its slowest member. When the pool is
+/// uneven, pinning the best edge removes that risk, so even the
+/// resolver's own edge is worth pinning.
+fn worthPinningHost(best: prober.Result, base: ?prober.Result, pool: []const prober.Result) bool {
+    const b = base orelse return true;
+    if (best.bandwidth_known and b.bandwidth_known) {
+        if (best.throughput_mbps < b.throughput_mbps) return false;
+    } else if (best.tls_ms > b.tls_ms * 1.2) {
+        return false;
+    }
+    if (!std.mem.eql(u8, &best.ip, &b.ip)) return true;
+    for (pool) |r| {
+        if (std.mem.eql(u8, &r.ip, &best.ip)) continue;
+        if (r.bandwidth_known and best.bandwidth_known) {
+            if (r.throughput_mbps < best.throughput_mbps * 0.8) return true;
+        } else if (r.tls_ms > best.tls_ms * 1.5) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// The dns-default measurement: the first answer DoH returns for `host`,
 /// given the same handshake + download treatment as the funnel. DoH
 /// bypasses /etc/hosts, so the number stays honest even when the host is
@@ -1248,12 +1513,34 @@ fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []con
 
 /// The hosts line for a preset's winner: the pair that was actually
 /// measured, tagged with its owner so later partial runs preserve it.
-fn pinEntry(arena: std.mem.Allocator, def: *const cidr.Preset, ip: []const u8, tls_ms: f64, throughput_mbps: f64, colo: []const u8) !atomic.Entry {
-    const note = if (colo.len > 0)
-        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}Mb/s {s}", .{ tls_ms, throughput_mbps, colo })
+/// One hosts line for a hostname. The owner is the hostname itself: the
+/// line belongs to that name, and a later run that measures the same name
+/// replaces it in place.
+fn hostPinEntry(arena: std.mem.Allocator, host: []const u8, ip: []const u8, tls_ms: f64, throughput_mbps: f64, mbps_known: bool, colo: []const u8) !atomic.Entry {
+    const rate = if (mbps_known)
+        try std.fmt.allocPrint(arena, "{d:.1}Mb/s", .{throughput_mbps})
     else
-        try std.fmt.allocPrint(arena, " tls {d:.0}ms {d:.1}Mb/s", .{ tls_ms, throughput_mbps });
-    return .{ .owner = def.name, .ip = ip, .host = def.host, .note = note };
+        "??Mb/s";
+    const note = if (colo.len > 0)
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {s} {s}", .{ tls_ms, rate, colo })
+    else
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {s}", .{ tls_ms, rate });
+    return .{ .owner = host, .ip = ip, .host = host, .note = note };
+}
+
+/// What the bandwidth column is missing, said once for the whole ranking.
+/// A host that answers without a body has no bandwidth to report — which
+/// is not the same as slow — so those edges are ranked by handshake
+/// latency. The cell says "??", the section says why.
+fn bandwidthNote(arena: std.mem.Allocator, rows: []const Row) !?[]const u8 {
+    var known: usize = 0;
+    for (rows) |r| {
+        if (r.mbps_known) known += 1;
+    }
+    if (known == rows.len) return null;
+    if (known == 0)
+        return try std.fmt.allocPrint(arena, "no edge returned a body — bandwidth is unknown for all of them, so the ranking is by handshake latency", .{});
+    return try std.fmt.allocPrint(arena, "bandwidth unknown for {d} of {d} edges — they answered without a body, so those are ranked by handshake latency", .{ rows.len - known, rows.len });
 }
 
 fn toCacheResult(arena: std.mem.Allocator, r: prober.Result) ?cache.ProbeResult {
@@ -1653,7 +1940,11 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
             } else {
                 // No baseline is itself information: say it instead of
                 // silently dropping the comparison.
-                try out.writeAll("  \x1b[33m⚠️ dns default unavailable · no comparison\x1b[0m\n");
+                if (std.mem.eql(u8, s.source, "config")) {
+                    try out.writeAll("  \x1b[33m⚠️ no dns default · the candidates are the configured list\x1b[0m\n");
+                } else {
+                    try out.writeAll("  \x1b[33m⚠️ dns default unavailable · no comparison\x1b[0m\n");
+                }
             }
         },
         .hosts => {
@@ -1671,9 +1962,9 @@ fn renderTtySection(arena: std.mem.Allocator, out: *Io.Writer, s: Section, now: 
         },
         .status => {
             if (std.mem.eql(u8, s.phase, "check")) {
-                try out.print("✅ check — {s} untouched · \x1b[2mspinip apply to pin\x1b[0m\n", .{atomic.hosts_path});
+                try out.print("✅ check — {s} untouched · \x1b[2mspinip apply <hostname> pins a host\x1b[0m\n", .{atomic.hosts_path});
             } else if (std.mem.eql(u8, s.phase, "host")) {
-                try out.print("no spinip block in {s} · \x1b[2mspinip apply to pin\x1b[0m\n", .{atomic.hosts_path});
+                try out.print("no spinip block in {s} · \x1b[2mspinip apply <hostname> pins a host\x1b[0m\n", .{atomic.hosts_path});
             } else if (std.mem.eql(u8, s.phase, "clean")) {
                 if (std.mem.eql(u8, s.outcome, "written")) {
                     try out.print("🧹 removed the spinip block from {s}\n", .{atomic.hosts_path});
@@ -1701,17 +1992,17 @@ fn renderTree(out: *Io.Writer, s: Section) !void {
         if (has_dns and i + 1 == leaves) {
             const b = s.baseline.?;
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>10} {s}{s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo, if (b.mbps_known) "" else "  · 这台下不了东西" });
+            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>10} {s}{s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo, "" });
         } else if (i == 0) {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, if (r.mbps_known) "" else "  · 这台下不了东西" });
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, "" });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         } else {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, if (r.mbps_known) "" else "  · 这台下不了东西" });
+            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, "" });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         }
@@ -2018,8 +2309,10 @@ test "test takes a URL, a site name, and site lists the library" {
     try std.testing.expectEqualStrings("cdn.jsdelivr.net", named.domains[0]);
     try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", named.paths[0]);
 
+    // A host the provider table knows gets that provider's path, so the
+    // download carries bytes instead of an error page.
     const bare = try parseOk(&.{ "spinip", "test", "github.com" });
-    try std.testing.expectEqualStrings("/", bare.paths[0]);
+    try std.testing.expectEqualStrings("/spinip/spinip", bare.paths[0]);
 
     const list = try parseOk(&.{ "spinip", "site" });
     try std.testing.expectEqual(Action.site, list.action);
@@ -2077,7 +2370,7 @@ test "an explicit verb keeps its meaning next to --force" {
     try std.testing.expectEqual(Action.host, p3.action);
 }
 
-test "a bare domain routes into the speedtest; apply with a domain refuses" {
+test "a bare domain routes into the speedtest; apply pins a hostname" {
     const p1 = try parseOk(&.{ "spinip", "github.com" });
     try std.testing.expectEqual(Action.@"test", p1.action);
     try std.testing.expectEqual(@as(usize, 1), p1.n_domains);
@@ -2087,7 +2380,14 @@ test "a bare domain routes into the speedtest; apply with a domain refuses" {
     try std.testing.expectEqual(@as(usize, 2), p2.n_domains);
     try std.testing.expectEqualStrings("hf.co", p2.domains[1]);
 
-    try parseReject(std.testing.allocator, &.{ "spinip", "apply", "github.com" }, "Milestone 3");
+    // apply pins a name, so a hostname is what it takes; a provider is
+    // not a name it can write.
+    const p3 = try parseOk(&.{ "spinip", "apply", "github.com" });
+    try std.testing.expectEqual(Action.apply, p3.action);
+    try std.testing.expectEqual(@as(usize, 1), p3.n_domains);
+    try std.testing.expectEqualStrings("github.com", p3.domains[0]);
+
+    try parseReject(std.testing.allocator, &.{ "spinip", "apply", "cloudflare" }, "apply pins a hostname");
 }
 
 test "verbs, presets and flags parse together" {

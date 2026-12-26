@@ -10,13 +10,15 @@
 pin the fast one into `/etc/hosts` — 1.1 MB, one command, no daemon.**
 
 ```sh
-spinip check cloudflare      # measure the edges, print the ranking
-spinip apply                 # pin the winner into /etc/hosts (one sudo)
+spinip check cloudflare      # measure a provider's edges, print the ranking
+spinip apply github.com     # pin that hostname to its fastest edge (one sudo)
 ```
 
 ## Why
 
 CDN front doors are Anycast: the same hostname is served by many edge IPs, and the one your resolver picks is not always the fastest from your network. SpinIP benchmarks candidate IPs with **real traffic** — TCP handshake, then a real TLS handshake with SNI, then an HTTP download — and pins the winners into `/etc/hosts`, atomically and idempotently.
+
+A hosts entry speaks about exactly one name, so the pin target is a **hostname**: `spinip apply github.com` races the edges that actually serve `github.com` — the resolver's own answer plus the edges of the providers that carry it — and writes the winner against that name. A provider's own site (`speed.cloudflare.com`) is not a pin target: pinning it would speed up nothing you visit. `spinip check <provider>` still measures a provider; it just never writes.
 
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
 - **Tiny, dependency-free** — no third-party packages at all; one binary per platform, 1.1 MB on macOS and 1.5 MB on Linux, where it is statically linked and needs no libc.
@@ -46,7 +48,8 @@ On Linux the installer takes the **statically linked musl build** first — it n
 spinip                       # show the current data: cached rankings per preset, instantly
 spinip info                  # the default, spelled out: instant cache replay, never probes
 spinip check                 # run the verification and show the winners — reads only
-spinip apply                 # pin the winners into /etc/hosts (the only sudo step)
+spinip apply <hostname>...  # pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
+spinip apply                 # re-measure the hostnames already pinned and refresh their pins
 spinip host                  # show the host table: what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
@@ -62,7 +65,7 @@ spinip -v                    # the table view (default: compact tree); -V lists 
 
 A bare `spinip` is `info`: an instant replay of the cached rankings, no
 probing at all. `check` runs the live verification — reads only, never
-escalates. Writing hosts is the explicit `apply`, and installing
+escalates. Writing hosts is the explicit `apply <hostname>`, and installing
 the periodic schedule is the explicit `service start` — both cost one sudo,
 and a run whose pins already match leaves the file (and the sudo prompt)
 untouched. `info` and `host` are instant reads from the cache and
@@ -141,7 +144,7 @@ SpinIP only ever edits between its own markers and never touches the rest of you
 
 ```
 # >>> spinip start >>>
-104.18.42.189   speed.cloudflare.com   # spinip:cloudflare tls 223ms 10.8Mb/s SIN
+104.18.42.189   github.com   # spinip:github.com tls 223ms 10.8Mb/s SIN
 # <<< spinip end <<<
 ```
 
@@ -496,8 +499,13 @@ heavy pulls — a rescanned runner keeps its pins, so the sudo prompt (and the
 hosts write) only happen when something actually changed:
 
 ```yaml
-- run: sudo spinip apply || true   # pin the fastest edges before npm install / docker pull
+- run: sudo spinip apply github.com npmjs.org || true   # pin those hostnames before the heavy pulls
 ```
+
+A runner has no hostname to name, so the pinned set is what it already has:
+`spinip apply` with no argument re-measures the hostnames already pinned
+and refreshes their pins. The write only happens when a pin actually
+changed — a runner keeps its pins, so the sudo prompt does not repeat.
 
 ## Roadmap
 
@@ -508,14 +516,27 @@ hosts write) only happen when something actually changed:
 - [x] M4 — v0.1.0 release
 - [x] M5 — `--lite` metered mode, `--prefer` provider filter, HTTP status + failure attribution
 - [x] M6 — the same code as a library: a C ABI, plus SQLite and DuckDB extensions
-- [ ] M7 — pinning a bare domain (`spinip apply example.com`), the one thing `apply` still refuses
+- [x] M7 — pinning a hostname (`spinip apply example.com`): the pin is written against the name you asked for
 
 ## Start here
 
 ```sh
-spinip check cloudflare     # measure the edges and print the ranking
-spinip apply                # pin the winner into /etc/hosts
+spinip check cloudflare     # measure a provider's edges and print the ranking
+spinip apply github.com     # pin that hostname to its fastest edge
+spinip apply                # refresh the hostnames already pinned
 spinip --config spinip.json check mycdn   # measure your own list, the same way every time
+```
+
+A config can also name the addresses for a hostname, the way it names them
+for a provider — then that list is the whole pool, and the resolver is not
+asked anything:
+
+```json
+{
+  "hosts": {
+    "github.com": ["140.82.112.3", "140.82.113.4"]
+  }
+}
 ```
 
 ## License

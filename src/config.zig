@@ -38,12 +38,27 @@ pub const Entry = struct {
     ips: []const [4]u8,
 };
 
+/// A hostname's own candidate list: the addresses to race when this name
+/// is pinned, given by hand instead of taken from the resolver.
+pub const HostEntry = struct {
+    host: []const u8,
+    ips: []const [4]u8,
+};
+
 pub const Config = struct {
     entries: []const Entry = &.{},
+    hosts: []const HostEntry = &.{},
 
     pub fn find(self: Config, name: []const u8) ?Entry {
         for (self.entries) |e| {
             if (std.mem.eql(u8, e.name, name)) return e;
+        }
+        return null;
+    }
+
+    pub fn findHost(self: Config, host: []const u8) ?HostEntry {
+        for (self.hosts) |e| {
+            if (std.mem.eql(u8, e.host, host)) return e;
         }
         return null;
     }
@@ -63,18 +78,44 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) !Config {
     const parsed = std.json.parseFromSlice(std.json.Value, arena, text, .{}) catch return error.Malformed;
     const root = parsed.value;
     if (root != .object) return error.Malformed;
-    const presets_value = root.object.get("presets") orelse return error.Malformed;
-    if (presets_value != .object) return error.Malformed;
-
     var out: std.ArrayList(Entry) = .empty;
-    var it = presets_value.object.iterator();
-    while (it.next()) |pair| {
-        const name = pair.key_ptr.*;
-        const value = pair.value_ptr.*;
-        const entry = try parseEntry(arena, name, value);
-        try out.append(arena, entry);
+    var seen = false;
+    if (root.object.get("presets")) |presets_value| {
+        seen = true;
+        if (presets_value != .object) return error.Malformed;
+        var it = presets_value.object.iterator();
+        while (it.next()) |pair| {
+            const name = pair.key_ptr.*;
+            const value = pair.value_ptr.*;
+            const entry = try parseEntry(arena, name, value);
+            try out.append(arena, entry);
+        }
     }
-    return .{ .entries = out.items };
+
+    // The "hosts" section is optional: it gives a hostname its own
+    // candidate list, the same way a preset gets one.
+    var hosts: std.ArrayList(HostEntry) = .empty;
+    if (root.object.get("hosts")) |hosts_value| {
+        seen = true;
+        if (hosts_value != .object) return error.Malformed;
+        var hit = hosts_value.object.iterator();
+        while (hit.next()) |pair| {
+            const host = pair.key_ptr.*;
+            const value = pair.value_ptr.*;
+            if (value != .array) return error.Malformed;
+            if (value.array.items.len == 0) return error.EmptyPreset;
+            var ips: std.ArrayList([4]u8) = .empty;
+            for (value.array.items) |item| {
+                if (item != .string) return error.Malformed;
+                const ip = cidr.parseIp4(item.string) orelse return error.BadAddress;
+                try ips.append(arena, ip);
+            }
+            try hosts.append(arena, .{ .host = host, .ips = ips.items });
+        }
+    }
+    // A config with neither section says nothing about anything.
+    if (!seen) return error.Malformed;
+    return .{ .entries = out.items, .hosts = hosts.items };
 }
 
 fn parseEntry(arena: std.mem.Allocator, name: []const u8, value: std.json.Value) !Entry {

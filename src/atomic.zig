@@ -45,10 +45,18 @@ pub const Outcome = enum {
 };
 
 pub fn writeHosts(io: Io, arena: std.mem.Allocator, entries: []const Entry, home: ?[]const u8) !Outcome {
+    return writeHostsDropping(io, arena, entries, home, &.{});
+}
+
+/// The same write, but a line owned by `drop` is taken out of the block
+/// instead of being preserved. The pin model changed once: a hosts entry
+/// speaks about the name written on it, so a provider's own site is not a
+/// pin target any more — and a name must not carry two addresses.
+pub fn writeHostsDropping(io: Io, arena: std.mem.Allocator, entries: []const Entry, home: ?[]const u8, drop: []const []const u8) !Outcome {
     var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
     defer etc.close(io);
 
-    const p = try plan(io, arena, etc, std.fs.path.basename(hosts_path), entries);
+    const p = try plan(io, arena, etc, std.fs.path.basename(hosts_path), entries, drop);
     if (!p.changed) return .unchanged;
     storeDirect(io, etc, std.fs.path.basename(hosts_path), p.new_content) catch |err| switch (err) {
         error.AccessDenied => try storeSudo(io, arena, hosts_path, p.new_content, home),
@@ -131,7 +139,7 @@ const Plan = struct {
     changed: bool,
 };
 
-fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8, entries: []const Entry) !Plan {
+fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8, entries: []const Entry, drop: []const []const u8) !Plan {
     const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => "",
         else => return err,
@@ -163,7 +171,18 @@ fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8
                     }
                 }
             }
-            if (!replaced) try preserved.append(arena, t);
+            if (!replaced) {
+                var dropped = false;
+                if (ownerOf(t)) |o| {
+                    for (drop) |d| {
+                        if (std.mem.eql(u8, o, d)) {
+                            dropped = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dropped) try preserved.append(arena, t);
+            }
         }
     }
 
@@ -226,7 +245,7 @@ fn splice(arena: std.mem.Allocator, content: []const u8, span: ?Span, block: []c
 
 /// Testable core of `writeHosts` for dirs the caller can already write.
 fn writeIn(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8, entries: []const Entry) !Outcome {
-    const p = try plan(io, arena, base_dir, sub_path, entries);
+    const p = try plan(io, arena, base_dir, sub_path, entries, &.{});
     if (!p.changed) return .unchanged;
     try storeDirect(io, base_dir, sub_path, p.new_content);
     return .written;

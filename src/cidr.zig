@@ -798,6 +798,15 @@ pub fn findPreset(name: []const u8) ?*const Preset {
     return null;
 }
 
+/// The path a provider's own host is measured with. A host measured as a
+/// domain wants the same path, so the bytes flow the same way.
+pub fn pathForHost(host: []const u8) ?[]const u8 {
+    for (&presets) |*p| {
+        if (std.mem.eql(u8, p.host, host)) return p.path;
+    }
+    return null;
+}
+
 pub fn parseAll(allocator: std.mem.Allocator, texts: []const []const u8) ![]Cidr {
     var out: std.ArrayList(Cidr) = .empty;
     errdefer out.deinit(allocator);

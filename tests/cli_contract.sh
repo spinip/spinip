@@ -119,8 +119,8 @@ expect_stderr "unknown service command" "an unknown service command says so"
 expect_exit 2 "test without a domain is rejected" test
 expect_stderr "needs at least one domain" "test without a domain says so"
 
-expect_exit 2 "apply with a bare domain is refused" apply github.com
-expect_stderr "pinning a bare domain" "apply with a bare domain says so"
+expect_exit 2 "apply with a provider is refused" apply cloudflare
+expect_stderr "apply pins a hostname" "apply with a provider says so"
 
 expect_exit 2 "--prefer without a domain is rejected" --prefer cloudflare info
 expect_stderr "--prefer applies to domain tests" "--prefer without a domain says so"
