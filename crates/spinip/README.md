@@ -62,8 +62,10 @@ Domain tests work the same way, and a URL keeps its path:
 let sections = client.test(&["cdn.jsdelivr.net/npm/vue@3/dist/vue.global.js"])?;
 ```
 
-`client.apply(&["github"])` is the one call that writes to `/etc/hosts` — it needs
-sudo, and it only ever touches the block between spinip's own markers.
+`client.apply(&["github.com"])` is the one call that writes to `/etc/hosts` — it
+needs sudo, and it only ever touches the block between spinip's own markers.
+Its targets are hostnames, not providers: a hosts entry speaks about one
+name, so `apply` pins the name you name.
 
 ## What you get back
 

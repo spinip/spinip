@@ -191,7 +191,9 @@ func (c *Client) Test(targets ...string) ([]Section, error) {
 	return c.Sections(append([]string{"test"}, targets...)...)
 }
 
-// Apply pins the winners into /etc/hosts — the one step that needs sudo.
+// Apply pins a hostname to its fastest edge in /etc/hosts — the one step
+// that needs sudo. The targets are hostnames, not providers: a hosts entry
+// speaks about one name.
 func (c *Client) Apply(targets ...string) ([]Section, error) {
 	return c.Sections(append([]string{"apply"}, targets...)...)
 }

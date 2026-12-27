@@ -275,7 +275,9 @@ impl Client {
         self.sections(&args)
     }
 
-    /// Pin the winners into `/etc/hosts` — the one step that needs sudo.
+    /// Pin a hostname to its fastest edge in `/etc/hosts` — the one step
+    /// that needs sudo. The targets are hostnames (`github.com`), not
+    /// providers: a hosts entry speaks about one name.
     pub fn apply(&self, targets: &[&str]) -> Result<Vec<Section>> {
         let mut args = vec!["apply"];
         args.extend_from_slice(targets);
