@@ -614,7 +614,7 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                             note,
                         }),
                         .slower_handshake => note = try joinNotes(arena, &[_][]const u8{
-                            try std.fmt.allocPrint(arena, "the winner answers later ({d:.0} vs {d:.0} ms) and has no bandwidth to make up for it — not pinned", .{
+                            try std.fmt.allocPrint(arena, "the winner answers later ({d:.0} vs {d:.0} ms), and the reference transfer still does not come sooner — not pinned", .{
                                 best.tls_ms,
                                 if (base) |x| x.tls_ms else 0,
                             }),
