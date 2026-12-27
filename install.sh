@@ -50,6 +50,9 @@ cleanup() { rm -rf "$TMPDIR_INSTALL"; }
 trap cleanup EXIT INT TERM
 
 BASE=""
+# A missing asset (404) and a failed download (the network wobbled) are
+# different problems, and the reader can only act on one of them.
+DOWNLOAD_FAILED=0
 for t in $CANDIDATES; do
   base="spinip-${VERSION}-${t}"
   url="https://github.com/${REPO}/releases/download/v${VERSION}/${base}.tar.xz"
@@ -59,9 +62,16 @@ for t in $CANDIDATES; do
     BASE="$base"
     break
   fi
+  # curl exits 22 on an HTTP error (a missing asset) and something else
+  # on a broken transfer.
+  [ $? -eq 22 ] || DOWNLOAD_FAILED=1
   rm -f "$TMPDIR_INSTALL/${base}.tar.xz" "$TMPDIR_INSTALL/${base}.tar.xz.sha256"
 done
-[ -n "$BASE" ] || err "no release asset for ${CANDIDATES} in v${VERSION} — download it from https://github.com/${REPO}/releases"
+if [ -z "$BASE" ]; then
+  [ "$DOWNLOAD_FAILED" -eq 0 ] \
+    || err "the download failed for every candidate (${CANDIDATES}) in v${VERSION} — the network, not the release, is the problem; try again"
+  err "no release asset for ${CANDIDATES} in v${VERSION} — download it from https://github.com/${REPO}/releases"
+fi
 
 log "verifying checksum"
 (cd "$TMPDIR_INSTALL" && sed 's/  .*/  '"${BASE}"'.tar.xz/' "${BASE}.tar.xz.sha256" > check.sum && shasum -a 256 -c check.sum 2>/dev/null || sha256sum -c check.sum)
