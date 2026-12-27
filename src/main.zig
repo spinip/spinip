@@ -11,7 +11,7 @@ const prober = @import("prober.zig");
 const service = @import("service.zig");
 const sites = @import("sites.zig");
 
-pub const version = "0.6.1";
+pub const version = "0.6.2";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
@@ -500,6 +500,10 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             // are re-measured — that is what a scheduled run does.
             var targets: std.ArrayList([]const u8) = .empty;
             for (parsed.domainSlice()) |host| try targets.append(arena, host);
+            if (parsed.site) |d| {
+                try targets.append(arena, d);
+                for (try siteNames(init, arena, d, probe_out)) |n| try targets.append(arena, n);
+            }
             if (targets.items.len == 0) {
                 const existing = atomic.listPins(init.io, arena) catch &[_]atomic.Entry{};
                 for (existing) |p| {
@@ -945,6 +949,10 @@ const Parsed = struct {
     mode_flag: ?Mode = null,
     service_cmd: service.Command = .start,
     domains: [64][]const u8 = undefined,
+    /// Pin this domain and the names its pages load from the same edge
+    /// network: a hosts entry speaks about one name, so a site is only
+    /// accelerated name by name.
+    site: ?[]const u8 = null,
     /// Request path per domain — what a test downloads. Defaults to "/",
     /// unless the built-in site library knows a path that returns bytes.
     paths: [64][]const u8 = undefined,
@@ -1015,6 +1023,9 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
                     return missing(errors, &p, "unknown preset '{s}' ({s})\n", .{ v, names });
                 }
             }
+        } else if (is(arg, "--site")) {
+            const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --site\n", .{});
+            p.site = v;
         } else if (is(arg, "--config")) {
             p.config = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --config\n", .{});
         } else if (is(arg, "--concurrency")) {
@@ -1527,6 +1538,90 @@ fn judgePin(best: prober.Result, base: ?prober.Result, pool: []const prober.Resu
     // One of them has no bandwidth to compare: the handshake decides.
     if (best.tls_ms <= b.tls_ms) return .pin;
     return .slower_handshake;
+}
+
+/// The names a site's own pages point at, kept only when the same edge
+/// network serves them.
+///
+/// A hosts entry speaks about one name, so a site is accelerated name by
+/// name — and only the names on the same provider can share one address.
+/// The provider is read off the resolved addresses (the published ranges),
+/// which costs one lookup and no probing.
+fn siteNames(init: std.process.Init, arena: std.mem.Allocator, domain: []const u8, probe_out: *Io.Writer) ![]const []const u8 {
+    const res = doh.resolveDomain(init.io, arena, domain, probe_out) catch return &.{};
+    if (res.ips.len == 0) return &.{};
+
+    var providers: std.ArrayList([]const u8) = .empty;
+    for (res.ips) |ip| {
+        const p = cidr.classifyIp(arena, ip) orelse continue;
+        var seen = false;
+        for (providers.items) |q| {
+            if (std.mem.eql(u8, q, p)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) try providers.append(arena, p);
+    }
+    if (providers.items.len == 0) return &.{};
+
+    const body = prober.httpsGet(init.io, arena, res.ips[0], domain, "/", "text/html", 5 * std.time.ns_per_s) catch return &.{};
+
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try extractHosts(arena, body)) |cand| {
+        if (out.items.len >= 16) break;
+        if (std.mem.eql(u8, cand, domain)) continue;
+        const r = doh.resolveDomain(init.io, arena, cand, probe_out) catch continue;
+        var same = false;
+        for (r.ips) |ip| {
+            const p = cidr.classifyIp(arena, ip) orelse continue;
+            for (providers.items) |q| {
+                if (std.mem.eql(u8, q, p)) {
+                    same = true;
+                    break;
+                }
+            }
+            if (same) break;
+        }
+        if (same) try out.append(arena, cand);
+    }
+    return out.items;
+}
+
+/// The hostnames a page points at: every absolute or protocol-relative
+/// URL in it.
+fn extractHosts(arena: std.mem.Allocator, body: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i + 2 < body.len) : (i += 1) {
+        if (body[i] != '/' or body[i + 1] != '/') continue;
+        const start = i + 2;
+        var j = start;
+        var dots: usize = 0;
+        while (j < body.len) : (j += 1) {
+            const c = body[j];
+            if (c == '/') break;
+            if (c == ':' or c == '?' or c == '#' or c == '"' or c == '\'' or c == '<' or c == '>') break;
+            if (c == '.') {
+                dots += 1;
+                continue;
+            }
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') break;
+        }
+        const host = body[start..j];
+        if (dots < 1 or host.len < 4) continue;
+        if (!std.ascii.isAlphabetic(host[host.len - 1])) continue;
+        var seen = false;
+        for (out.items) |h| {
+            if (std.mem.eql(u8, h, host)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) try out.append(arena, host);
+        i = j - 1;
+    }
+    return out.items;
 }
 
 /// The dns-default measurement: the first answer DoH returns for `host`,
@@ -2458,6 +2553,25 @@ test "a bare domain routes into the speedtest; apply pins a hostname" {
     try std.testing.expectEqualStrings("github.com", p3.domains[0]);
 
     try parseReject(std.testing.allocator, &.{ "spinip", "apply", "cloudflare" }, "apply pins a hostname");
+}
+
+test "a page's hostnames are pulled out of it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const html =
+        \\<a href="https://cdn.example.net/app.js">x</a>
+        \\<img src="//img.example.org/logo.png">
+        \\<script src="/local.js"></script>
+        \\<p>schema.org and www.w3.org</p>
+    ;
+    const hosts = try extractHosts(arena, html);
+    // Only the absolute and protocol-relative ones: a bare "schema.org"
+    // in the text is not a host the site loads from.
+    try std.testing.expectEqual(@as(usize, 2), hosts.len);
+    try std.testing.expectEqualStrings("cdn.example.net", hosts[0]);
+    try std.testing.expectEqualStrings("img.example.org", hosts[1]);
 }
 
 test "verbs, presets and flags parse together" {

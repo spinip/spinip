@@ -20,6 +20,12 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 
 A hosts entry speaks about exactly one name, so the pin target is a **hostname**: `spinip apply github.com` races the edges that actually serve `github.com` — the resolver's own answer plus the edges of the providers that carry it — and writes the winner against that name. A provider's own site (`speed.cloudflare.com`) is not a pin target: pinning it would speed up nothing you visit. `spinip check <provider>` still measures a provider; it just never writes.
 
+**Accelerating a site means accelerating the names it loads.** A hosts entry speaks about one name, so `spinip apply --site example.com` reads the page, takes the hostnames it points at, and keeps the ones the same edge network serves (the provider is read off the resolved addresses — the published ranges — so it costs one lookup and no probing). Those names are then pinned by the same measurement as any other hostname.
+
+One Cloudflare edge serves every Cloudflare hostname it carries: `cdnjs.cloudflare.com` through an address that is not even in its DNS answer returns the same 166 993 bytes. Fastly and Azure Front Door do the same. GitHub does not — `objects.githubusercontent.com` through `github.com`'s address answers 404, a different pool with different content — so those names are pinned on their own.
+
+The providers measure **a file on their edge**, not the vendor's homepage: Cloudflare's own byte generator (1 000 000 B), the index of every package on PyPI (50 638 903 B), a script on AWS's CloudFront (300 433 B), Bunny's demo asset (2 863 701 B), Gcore's homepage (837 863 B), CacheFly's site (1 589 164 B). Imperva is a WAF and hands no body to a crawler — its bandwidth stays `unknown`, and it says so.
+
 A pin is weighed on **both** axes. A handshake is paid on every request; a bandwidth only matters once there are bytes to move — so the two are added up over a **one-megabyte reference transfer**, and the winner is pinned when it delivers that sooner. An edge that answers 154 ms later but downloads 7× faster still wins a megabyte (1.09 s against 6.13 s); an edge that is slower on both axes does not. The verdict says so in the same terms: `tls 2.2× slower (288 vs 134 ms) · bandwidth 7.4× more (10.5 vs 1.4 Mb/s) · a 1 MB transfer takes 1.09 s vs 6.13 s`.
 
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
@@ -51,6 +57,7 @@ spinip                       # show the current data: cached rankings per preset
 spinip info                  # the default, spelled out: instant cache replay, never probes
 spinip check                 # run the verification and show the winners — reads only
 spinip apply <hostname>...  # pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
+spinip apply --site <domain> # pin a domain and the names its pages load from the same edge network
 spinip apply                 # re-measure the hostnames already pinned and refresh their pins
 spinip host                  # show the host table: what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts

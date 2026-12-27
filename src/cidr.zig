@@ -152,7 +152,11 @@ pub const Preset = struct {
 pub const presets = [_]Preset{
     .{
         .name = "cloudflare",
+        // Cloudflare's own speed-test endpoint: it hands out exactly the
+        // number of bytes asked for, so the measurement is bytes and not
+        // the size of a marketing page.
         .host = "speed.cloudflare.com",
+        .path = "/__down?bytes=1000000",
         .cidrs = &.{
             "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
             "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
@@ -162,7 +166,10 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "fastly",
-        .host = "www.fastly.com",
+        // A real Fastly customer, not Fastly's own homepage: the index
+        // of every package on PyPI is one flat file served from the edge.
+        .host = "pypi.org",
+        .path = "/simple/",
         .cidrs = &.{
             "23.235.32.0/20", "43.249.72.0/22", "90.98.0.0/17", "90.98.128.0/18",
             "103.244.50.0/24", "103.245.222.0/23", "103.245.224.0/24", "104.156.80.0/20",
@@ -174,7 +181,10 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "cloudfront",
-        .host = "aws.amazon.com",
+        // A static asset on AWS's own CloudFront, not the AWS homepage:
+        // a script that stays put and carries bytes.
+        .host = "d0.m.awsstatic.com",
+        .path = "/awsm-acslibs/1.0/bundle/index.js",
         .cidrs = &.{
             "23.228.249.0/24", "120.52.22.96/27", "23.228.222.0/24", "205.251.249.0/24",
             "180.163.57.128/26", "23.228.220.0/24", "204.246.168.0/22", "111.13.171.128/26",
@@ -235,7 +245,10 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "bunny",
-        .host = "bunny.net",
+        // Bunny's own demo asset — the globe animation they serve from
+        // their edge to show it works.
+        .host = "Bunny-Reddit.b-cdn.net",
+        .path = "/globe%20animation_2.webm",
         .concurrency = 8,
         .cidrs = &.{
             "89.187.188.227/32", "89.187.188.228/32", "89.187.162.249/32", "89.187.162.242/32",
@@ -637,12 +650,13 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "cachefly",
-        .host = "cachefly.cachefly.net",
-        // The root answers 200 with no body at all — the only path that
-        // carries bytes, so the download can be measured.
-        .path = "/index.html",
-        // cachefly.cachefly.net/ips/cdn.txt. www.cachefly.com resolves outside
-        // these ranges, so the download host is the feed host itself.
+        // CacheFly's own site: the CDN vendor's homepage is served from
+        // its edge, and it carries a megabyte of real content.
+        .host = "www.cachefly.com",
+        // The old host (cachefly.cachefly.net) answers 200 with an empty
+        // body — nothing to measure. The vendor's own homepage carries a
+        // megabyte of real content from the same edge.
+        .path = "/",
         .cidrs = &.{
             "205.234.175.0/24", "204.93.150.0/24", "204.93.142.0/23", "167.88.158.0/24",
             "66.225.197.0/24", "45.88.132.0/22", "82.80.224.190/32", "167.71.238.159/32",
@@ -651,6 +665,8 @@ pub const presets = [_]Preset{
     },
     .{
         .name = "frontdoor",
+        // Azure Front Door's edge answers with its own error page when the
+        // path is not one it routes — and that page is served at the edge.
         .host = "dinitelemetry.azurefd.net",
         // AzureFrontDoor.Frontend service tag from Microsoft ServiceTags_Public
         // (refreshed weekly). dinitelemetry.azurefd.net is a Microsoft-owned probe

@@ -211,8 +211,15 @@ const Conn = struct {
     write_buf: []u8,
     app_read: []u8,
     app_write: []u8,
+    /// A connection can be closed twice: the error path closes it and the
+    /// `errdefer` closes it again. Closing the same descriptor twice is
+    /// EBADF — and worse, the number may have been handed to another
+    /// socket in between, so the second close would take that one down.
+    closed: bool = false,
 
     fn deinit(self: *Conn, io: Io) void {
+        if (self.closed) return;
+        self.closed = true;
         if (comptime winsock.is_windows) {
             winsock.close(self.socket);
         } else {
