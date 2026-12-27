@@ -539,51 +539,82 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
             var pins: std.ArrayList(atomic.Entry) = .empty;
 
+            const home = init.environ_map.get("HOME");
+            var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
+            defer if (home_dir) |*d| d.close(init.io);
+
             // What to pin, in the order the reader named it:
             //   a hostname      — measured on its own
             //   a service name  — every name that service is reached by
             //   a provider      — every name the domain table gives it
             //   a group         — the providers in it
             //   nothing         — the whole set: the table and the services
-            var targets: std.ArrayList([]const u8) = .empty;
-            for (parsed.domainSlice()) |host| try appendTarget(arena, &targets, host);
+            // Two kinds of target, and the difference is what the run
+            // costs:
+            //   precise — a name the reader named. It is measured on its
+            //             own: its own DNS answer, its own race.
+            //   macro   — a provider's names from the domain table. One
+            //             edge is measured for the provider, and every
+            //             name is checked against it, one by one.
+            var precise: std.ArrayList([]const u8) = .empty;
+            var macro: std.ArrayList(MacroGroup) = .empty;
+            const table = try loadTable(init, arena, parsed.domains_file);
+
+            for (parsed.domainSlice()) |host| try appendTarget(arena, &precise, host);
             for (parsed.serviceSlice()) |svc_name| {
                 const svc = sites.find(svc_name) orelse continue;
-                for (svc.names) |n| try appendTarget(arena, &targets, n);
+                for (svc.names) |n| try appendTarget(arena, &precise, n);
             }
-            const table = try loadTable(init, arena, parsed.domains_file);
             for (parsed.presetSlice()) |alias| {
                 if (cidr.isGroup(alias)) {
                     for (cidr.presets) |pr| {
                         if (!std.mem.eql(u8, pr.group, alias)) continue;
-                        for (try table.namesFor(arena, pr.name)) |n| try appendTarget(arena, &targets, n);
+                        try appendMacro(arena, &macro, table, pr.name);
                     }
                 } else if (cidr.findPreset(alias)) |pr| {
-                    for (try table.namesFor(arena, pr.name)) |n| try appendTarget(arena, &targets, n);
+                    try appendMacro(arena, &macro, table, pr.name);
                 }
             }
             if (parsed.site) |d| {
-                try appendTarget(arena, &targets, d);
-                for (try siteNames(init, arena, d, probe_out)) |n| try appendTarget(arena, &targets, n);
+                try appendTarget(arena, &precise, d);
+                for (try siteNames(init, arena, d, probe_out)) |n| try appendTarget(arena, &precise, n);
             }
-            if (targets.items.len == 0) {
-                // The default is the whole set: every name the domain
-                // table knows, every name each service is reached by, and
-                // whatever this machine had pinned before.
-                for (table.entries) |e| try appendTarget(arena, &targets, e.name);
+            if (macro.items.len == 0 and precise.items.len == 0) {
+                // The default is the whole set: every provider's names
+                // from the domain table, every name each service is
+                // reached by, and whatever this machine had pinned before.
+                for (try table.providers(arena)) |p| try appendMacro(arena, &macro, table, p);
                 for (sites.all) |svc| {
-                    for (svc.names) |n| try appendTarget(arena, &targets, n);
+                    for (svc.names) |n| try appendTarget(arena, &precise, n);
                 }
                 const existing = atomic.listPins(init.io, arena) catch &[_]atomic.Entry{};
                 for (existing) |p| {
                     // A pin of a provider's own site is left alone: it is
                     // not a hostname anybody asked for.
                     if (isProviderName(p.owner)) continue;
-                    try appendTarget(arena, &targets, p.host);
+                    try appendTarget(arena, &precise, p.host);
                 }
             }
 
-            for (targets.items) |host| {
+            // The macro path first: one edge per provider, every name
+            // checked against it.
+            for (macro.items) |group| {
+                const def = cidr.findPreset(group.provider) orelse continue;
+                const edge = try providerBestEdge(init, arena, def, home_dir, probe_out, concurrency, max_body) orelse continue;
+                try pinProviderNames(init, arena, def, edge, group.names, &pins, probe_out, max_body);
+            }
+
+            for (precise.items) |host| {
+                // A name the macro path already pinned is not measured a
+                // second time.
+                var already = false;
+                for (pins.items) |p| {
+                    if (std.mem.eql(u8, p.owner, host)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
                 const path = resolvePath(host, host);
                 var candidates: std.ArrayList([4]u8) = .empty;
                 // A config can name the addresses for this hostname itself:
@@ -1627,6 +1658,100 @@ fn judgePin(best: prober.Result, base: ?prober.Result, pool: []const prober.Resu
     return .slower_handshake;
 }
 
+/// One provider's fastest edge, and the facts a pin note needs.
+const Edge = struct {
+    ip: [4]u8,
+    tls_ms: f64,
+    mbps: f64,
+    mbps_known: bool,
+    colo: []const u8,
+};
+
+/// The fastest edge of one provider, measured the way `check` measures
+/// it: the cached ranking while it is fresh, a fresh sweep when it is not.
+fn providerBestEdge(init: std.process.Init, arena: std.mem.Allocator, def: *const cidr.Preset, home_dir: ?Io.Dir, probe_out: *Io.Writer, concurrency: u16, max_body: u64) !?Edge {
+    const key = try std.fmt.allocPrint(arena, "preset:{s}", .{def.name});
+    if (home_dir) |hd| {
+        if (cache.load(init.io, arena, hd, key) catch null) |e| {
+            if (e.results.len > 0) {
+                const r = e.results[0];
+                const ip = parseIp4(r.ip) orelse return null;
+                return Edge{
+                    .ip = ip,
+                    .tls_ms = r.tls_ms,
+                    .mbps = r.throughput_mbps,
+                    .mbps_known = r.throughput_mbps > 0,
+                    .colo = try arena.dupe(u8, r.colo),
+                };
+            }
+        }
+    }
+    const scan = try scanPreset(init, arena, def, null, concurrency, probe_out, max_body);
+    if (home_dir != null) saveScan(init, arena, key, scan.results, null, &.{});
+    if (scan.results.len == 0) return null;
+    const r = scan.results[0];
+    return Edge{
+        .ip = r.ip,
+        .tls_ms = r.tls_ms,
+        .mbps = r.throughput_mbps,
+        .mbps_known = r.bandwidth_known,
+        .colo = try arena.dupe(u8, r.coloSlice()),
+    };
+}
+
+/// Pin every name of one provider to that provider's fastest edge.
+///
+/// This is the shape the Cloudflare IP tools use — one address, every
+/// name the provider answers for — but checked **name by name**: the edge
+/// has to answer for the name, and the pin is only written when it beats
+/// the resolver's own answer for that name.
+fn pinProviderNames(
+    init: std.process.Init,
+    arena: std.mem.Allocator,
+    def: *const cidr.Preset,
+    edge: Edge,
+    names: []const []const u8,
+    pins: *std.ArrayList(atomic.Entry),
+    probe_out: *Io.Writer,
+    max_body: u64,
+) !void {
+    var ip_buf: [16]u8 = undefined;
+    const edge_text = try arena.dupe(u8, cidr.formatIp4(edge.ip, &ip_buf));
+    for (names) |name| {
+        const path = resolvePath(name, name);
+        // Does the edge answer for this name? One handshake with the
+        // name's own SNI: a provider edge carries the names it serves,
+        // and nothing else.
+        const ms = prober.verifyProbe(init.io, arena, edge.ip, name) orelse continue;
+        // The resolver's own answer, measured the same way — the bar a
+        // pin has to clear.
+        const res = doh.resolveDomain(init.io, arena, name, probe_out) catch continue;
+        if (res.ips.len == 0) continue;
+        const base = prober.measureOne(init.io, arena, res.ips[0], name, path, max_body);
+        if (base) |b| {
+            if (edge.mbps_known and b.bandwidth_known) {
+                const t_edge = transfer_ms(ms, edge.mbps, reference_bytes);
+                const t_base = transfer_ms(b.tls_ms, b.throughput_mbps, reference_bytes);
+                if (t_edge >= t_base) continue;
+            } else if (ms > b.tls_ms * 1.2) {
+                continue;
+            }
+        }
+        const note = if (edge.colo.len > 0)
+            try std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s} {s}", .{ def.name, ms, try rate(arena, edge.mbps, edge.mbps_known), edge.colo })
+        else
+            try std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s}", .{ def.name, ms, try rate(arena, edge.mbps, edge.mbps_known) });
+        try pins.append(arena, .{ .owner = name, .ip = edge_text, .host = name, .note = note });
+    }
+}
+
+/// The rate as it is written down: a number when it was measured, and a
+/// question mark when there was nothing to measure.
+fn rate(arena: std.mem.Allocator, mbps: f64, known: bool) ![]const u8 {
+    if (!known) return "??Mb/s";
+    return std.fmt.allocPrint(arena, "{d:.1}Mb/s", .{mbps});
+}
+
 /// The domain table in hand: the one compiled into the binary, or the
 /// custom file that replaces it.
 fn loadTable(init: std.process.Init, arena: std.mem.Allocator, path: ?[]const u8) !domtable.Table {
@@ -1637,6 +1762,19 @@ fn loadTable(init: std.process.Init, arena: std.mem.Allocator, path: ?[]const u8
         return error.CannotReadTable;
     };
     return domtable.Table.parse(arena, text);
+}
+
+/// A provider and the names the domain table gives it.
+const MacroGroup = struct { provider: []const u8, names: []const []const u8 };
+
+/// Add a provider's names to the macro list, once.
+fn appendMacro(arena: std.mem.Allocator, groups: *std.ArrayList(MacroGroup), table: domtable.Table, provider: []const u8) !void {
+    for (groups.items) |g| {
+        if (std.mem.eql(u8, g.provider, provider)) return;
+    }
+    const names = try table.namesFor(arena, provider);
+    if (names.len == 0) return;
+    try groups.append(arena, .{ .provider = provider, .names = names });
 }
 
 /// Add a name to the target list, once. Two services can share a host —
@@ -1776,14 +1914,11 @@ fn measureBaseline(init: std.process.Init, arena: std.mem.Allocator, host: []con
 /// line belongs to that name, and a later run that measures the same name
 /// replaces it in place.
 fn hostPinEntry(arena: std.mem.Allocator, host: []const u8, ip: []const u8, tls_ms: f64, throughput_mbps: f64, mbps_known: bool, colo: []const u8) !atomic.Entry {
-    const rate = if (mbps_known)
-        try std.fmt.allocPrint(arena, "{d:.1}Mb/s", .{throughput_mbps})
-    else
-        "??Mb/s";
+    const r = try rate(arena, throughput_mbps, mbps_known);
     const note = if (colo.len > 0)
-        try std.fmt.allocPrint(arena, " tls {d:.0}ms {s} {s}", .{ tls_ms, rate, colo })
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {s} {s}", .{ tls_ms, r, colo })
     else
-        try std.fmt.allocPrint(arena, " tls {d:.0}ms {s}", .{ tls_ms, rate });
+        try std.fmt.allocPrint(arena, " tls {d:.0}ms {s}", .{ tls_ms, r });
     return .{ .owner = host, .ip = ip, .host = host, .note = note };
 }
 
@@ -2665,7 +2800,13 @@ test "a bare domain routes into the speedtest; apply pins a hostname" {
     try std.testing.expectEqual(@as(usize, 1), p3.n_domains);
     try std.testing.expectEqualStrings("github.com", p3.domains[0]);
 
-    try parseReject(std.testing.allocator, &.{ "spinip", "apply", "cloudflare" }, "apply pins a hostname");
+    // A provider name is an alias for the names the domain table gives it.
+    const p4 = try parseOk(&.{ "spinip", "apply", "cloudflare" });
+    try std.testing.expectEqual(Action.apply, p4.action);
+    try std.testing.expectEqual(@as(usize, 1), p4.n_presets);
+    try std.testing.expectEqualStrings("cloudflare", p4.presets[0]);
+
+    try parseReject(std.testing.allocator, &.{ "spinip", "apply", "nonsense" }, "neither a preset");
 }
 
 test "a page's hostnames are pulled out of it" {
