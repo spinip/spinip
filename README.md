@@ -20,6 +20,8 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 
 A hosts entry speaks about exactly one name, so the pin target is a **hostname**: `spinip apply github.com` races the edges that actually serve `github.com` — the resolver's own answer plus the edges of the providers that carry it — and writes the winner against that name. A provider's own site (`speed.cloudflare.com`) is not a pin target: pinning it would speed up nothing you visit. `spinip check <provider>` still measures a provider; it just never writes.
 
+**`spinip apply` with no name pins a whole set of services** — the built-in library (`spinip site` lists them), every name each service is reached by, plus whatever this machine had pinned before. GitHub is three names — `github.com`, `objects.githubusercontent.com`, `codeload.github.com` — because a hosts entry speaks about one name; Hugging Face is three more (`huggingface.co`, `transfer.xethub.hf.co`, `cdn-lfs-us-1.hf.co`). Each name is measured on its own, so a name that has a faster edge of its own gets it — a service's other door is not forced onto the first door's edge, which can be much slower for it.
+
 **Accelerating a site means accelerating the names it loads.** A hosts entry speaks about one name, so `spinip apply --site example.com` reads the page, takes the hostnames it points at, and keeps the ones the same edge network serves (the provider is read off the resolved addresses — the published ranges — so it costs one lookup and no probing). Those names are then pinned by the same measurement as any other hostname.
 
 One Cloudflare edge serves every Cloudflare hostname it carries: `cdnjs.cloudflare.com` through an address that is not even in its DNS answer returns the same 166 993 bytes. Fastly and Azure Front Door do the same. GitHub does not — `objects.githubusercontent.com` through `github.com`'s address answers 404, a different pool with different content — so those names are pinned on their own.
@@ -58,7 +60,7 @@ spinip info                  # the default, spelled out: instant cache replay, n
 spinip check                 # run the verification and show the winners — reads only
 spinip apply <hostname>...  # pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
 spinip apply --site <domain> # pin a domain and the names its pages load from the same edge network
-spinip apply                 # re-measure the hostnames already pinned and refresh their pins
+spinip apply                 # pin the whole built-in service set — every name each service is reached by
 spinip host                  # show the host table: what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks

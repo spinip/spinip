@@ -11,7 +11,7 @@ const prober = @import("prober.zig");
 const service = @import("service.zig");
 const sites = @import("sites.zig");
 
-pub const version = "0.6.2";
+pub const version = "0.6.3";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
@@ -24,7 +24,7 @@ const usage =
     \\                                a URL with a path downloads that path, so bandwidth is measurable
     \\  spinip site                  list the built-in site library: known hosts and a probe path that returns bytes
     \\  spinip apply <hostname>...  pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
-    \\  spinip apply                 re-measure the hostnames already pinned and refresh their pins
+    \\  spinip apply                 pin the whole built-in service set — every name each service is reached by
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
@@ -73,8 +73,11 @@ const usage =
     \\
     \\`apply` pins a hostname: the edge is written against the name you
     \\asked for, so the speed that was measured lands on the traffic you
-    \\actually make. A provider's own site is not a pin target —
-    \\`spinip check <provider>` measures a provider instead. The pins go
+    \\actually make. With no name it pins the whole built-in service set —
+    \\every name each service is reached by (`spinip site` lists them) —
+    \\plus whatever this machine had pinned before. A provider's own site
+    \\is not a pin target — `spinip check <provider>` measures a provider
+    \\instead. The pins go
     \\into /etc/hosts between spinip markers; everything outside the
     \\markers is left untouched. The write goes through sudo only for that
     \\one file, and `spinip clean` removes the block and restores the file.
@@ -242,8 +245,16 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             };
         },
         .site => {
-            for (sites.all) |site| {
-                try out.print("{s:<12} {s:<26} {s:<44} {s}\n", .{ site.name, site.host, site.path, site.what });
+            for (sites.all) |svc| {
+                // Every name the service is reached by: a hosts entry
+                // speaks about one name, so a service is pinned name by
+                // name.
+                var names: std.ArrayList(u8) = .empty;
+                for (svc.names, 0..) |n, i| {
+                    if (i > 0) try names.appendSlice(arena, " ");
+                    try names.appendSlice(arena, n);
+                }
+                try out.print("{s:<12} {s:<56} {s:<26} {s}\n", .{ svc.name, names.items, svc.path, svc.what });
             }
         },
         .@"test" => {
@@ -496,8 +507,9 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
             var pins: std.ArrayList(atomic.Entry) = .empty;
 
-            // Named hosts first; with no name, the hostnames already pinned
-            // are re-measured — that is what a scheduled run does.
+            // Named hosts first. Then the whole built-in service set —
+            // every name each service is reached by — because a run with
+            // no name is a run that accelerates the services spinip knows.
             var targets: std.ArrayList([]const u8) = .empty;
             for (parsed.domainSlice()) |host| try targets.append(arena, host);
             if (parsed.site) |d| {
@@ -505,23 +517,18 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 for (try siteNames(init, arena, d, probe_out)) |n| try targets.append(arena, n);
             }
             if (targets.items.len == 0) {
+                for (sites.all) |svc| {
+                    for (svc.names) |n| try appendTarget(arena, &targets, n);
+                }
+                // Whatever else this machine had pinned stays in the set:
+                // a name the user pinned by hand is refreshed too.
                 const existing = atomic.listPins(init.io, arena) catch &[_]atomic.Entry{};
                 for (existing) |p| {
                     // A pin of a provider's own site is left alone: it is
                     // not a hostname anybody asked for.
                     if (isProviderName(p.owner)) continue;
-                    try targets.append(arena, p.host);
+                    try appendTarget(arena, &targets, p.host);
                 }
-            }
-            if (targets.items.len == 0) {
-                try emitter.emit(.{
-                    .kind = .status,
-                    .phase = "hosts",
-                    .outcome = "untouched",
-                    .note = "nothing pinned yet — name a host: spinip apply github.com",
-                });
-                try emitter.done();
-                return 0;
             }
 
             for (targets.items) |host| {
@@ -604,7 +611,11 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                     switch (judgePin(best, baseline, results)) {
                         .pin => {
                             var ip_buf: [16]u8 = undefined;
-                            entry = try hostPinEntry(arena, host, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.bandwidth_known, best.coloSlice());
+                            // The address is copied into the arena: the
+                            // buffer it was formatted in is this scope's,
+                            // and the entry outlives it.
+                            const ip = try arena.dupe(u8, cidr.formatIp4(best.ip, &ip_buf));
+                            entry = try hostPinEntry(arena, host, ip, best.tls_ms, best.throughput_mbps, best.bandwidth_known, best.coloSlice());
                         },
                         .pool_even => note = try joinNotes(arena, &[_][]const u8{
                             "the pool is even — every edge measures the same, so a pin would change nothing",
@@ -899,7 +910,9 @@ fn pathOf(arg: []const u8) []const u8 {
 fn resolvePath(arg: []const u8, host: []const u8) []const u8 {
     const typed = pathOf(arg);
     if (!std.mem.eql(u8, typed, "/")) return typed;
-    if (sites.findByHost(host)) |site| return site.path;
+    if (sites.findByHost(host)) |svc| {
+        if (svc.body) return svc.path;
+    }
     if (cidr.pathForHost(host)) |p| return p;
     return "/";
 }
@@ -1084,9 +1097,9 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
                         return missing(errors, &p, "group '{s}' has no presets yet\n", .{arg});
                 },
                 .site => {
-                    const site = sites.find(arg).?;
-                    p.domains[p.n_domains] = site.host;
-                    p.paths[p.n_domains] = site.path;
+                    const svc = sites.find(arg).?;
+                    p.domains[p.n_domains] = svc.names[0];
+                    p.paths[p.n_domains] = svc.path;
                     p.n_domains += 1;
                 },
                 .domain => {
@@ -1538,6 +1551,16 @@ fn judgePin(best: prober.Result, base: ?prober.Result, pool: []const prober.Resu
     // One of them has no bandwidth to compare: the handshake decides.
     if (best.tls_ms <= b.tls_ms) return .pin;
     return .slower_handshake;
+}
+
+/// Add a name to the target list, once. Two services can share a host —
+/// jsDelivr's two measuring paths, the Hugging Face service and its
+/// transfer host — and a name measured twice is a name written twice.
+fn appendTarget(arena: std.mem.Allocator, targets: *std.ArrayList([]const u8), name: []const u8) !void {
+    for (targets.items) |t| {
+        if (std.mem.eql(u8, t, name)) return;
+    }
+    try targets.append(arena, name);
 }
 
 /// The names a site's own pages point at, kept only when the same edge
@@ -2439,13 +2462,17 @@ test "a URL keeps its path, and a known host gets one from the library" {
     try std.testing.expectEqualStrings("/", resolvePath("example.com", "example.com"));
 }
 
-test "the site library resolves by name and by host" {
-    try std.testing.expectEqualStrings("cdn.jsdelivr.net", sites.find("jsdelivr").?.host);
+test "the service library resolves by name and by host" {
+    try std.testing.expectEqualStrings("cdn.jsdelivr.net", sites.find("jsdelivr").?.names[0]);
     try std.testing.expect(sites.find("jsdelivr").?.body);
     try std.testing.expect(sites.find("nope") == null);
-    // Only entries that actually return bytes answer a host lookup.
+    // The measuring path belongs to the service's first name.
     try std.testing.expectEqualStrings("/npm/vue@3/dist/vue.global.js", sites.findByHost("cdn.jsdelivr.net").?.path);
-    try std.testing.expect(sites.findByHost("download.epicgames.com") == null);
+    // A service is reached by several names, and the other ones are found
+    // by name — that is how one site becomes several hosts entries.
+    try std.testing.expectEqualStrings("github", sites.findByName("codeload.github.com").?.name);
+    try std.testing.expectEqual(@as(usize, 3), sites.find("github").?.names.len);
+    try std.testing.expectEqual(@as(usize, 3), sites.find("hf").?.names.len);
 }
 
 test "a group name expands to its presets" {
