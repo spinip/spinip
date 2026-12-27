@@ -2046,9 +2046,10 @@ fn printVerdict(arena: std.mem.Allocator, out: *Io.Writer, s: Section) !void {
     }
     if (tls_part != null or bw_part != null) {
         const color = if (winning) "\x1b[1m\x1b[32m" else "\x1b[1m\x1b[33m";
-        // A preset ranking's rank 1 is the pinned IP; a domain test pins
-        // nothing, so say "best".
-        const subject = if (s.is_domain) "best" else "pinned";
+        // Nothing is pinned by a ranking any more — a provider scan never
+        // writes, and a domain ranking writes its winner under the host's
+        // own name. The row is simply the best one.
+        const subject = "best";
         try out.print("  {s}⚡ {s} vs dns default", .{ color, subject });
         if (tls_part) |p| try out.print(" · {s}", .{p});
         if (bw_part) |p| try out.print(" · {s}", .{p});
