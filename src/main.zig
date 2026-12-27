@@ -10,6 +10,7 @@ const flush = @import("flush.zig");
 const prober = @import("prober.zig");
 const service = @import("service.zig");
 const sites = @import("sites.zig");
+const domtable = @import("domains.zig");
 
 pub const version = "0.6.3";
 
@@ -20,11 +21,17 @@ const usage =
     \\  spinip                       show the current data: cached rankings per preset, instantly
     \\  spinip info                  the default, spelled out: instant cache replay, never probes
     \\  spinip check                 run the verification and show the winners — reads only, never writes
-    \\  spinip test <domain|url>...   speedtest a site: DoH-resolve it, find which CDNs serve it, rank the answer's edges
+    \\  spinip speedtest <domain>...  speedtest a site: DoH-resolve it, find which CDNs serve it, rank the answer's edges
     \\                                a URL with a path downloads that path, so bandwidth is measurable
-    \\  spinip site                  list the built-in site library: known hosts and a probe path that returns bytes
-    \\  spinip apply <hostname>...  pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
-    \\  spinip apply                 pin the whole built-in service set — every name each service is reached by
+    \\  spinip test <domain|url>...   the same, spelled the short way
+    \\  spinip domains                list the domain table: the names each provider answers for
+    \\  spinip site                  list the built-in service library: known hosts and a probe path that returns bytes
+    \\  spinip apply <name>...       pin to /etc/hosts (the only sudo step). A name is a hostname, a
+    \\                                service (hf | github | jsdelivr | cdnjs | steam | epic | riot), a
+    \\                                provider (cloudflare | fastly | cloudfront | bunny | gcore |
+    \\                                imperva | cachefly | frontdoor | github) or a group (cdn | code)
+    \\  spinip apply                 pin the whole set: every name the domain table knows, every name
+    \\                                each service is reached by, and whatever this machine had pinned
     \\  spinip host                  show the host table: what spinip has pinned in /etc/hosts
     \\  spinip clean                 remove the spinip block from /etc/hosts
     \\  spinip service <cmd>         periodic re-verification: start | stop | restart
@@ -43,6 +50,7 @@ const usage =
     \\      --lite                     metered links: cap every download at the first 64 KiB (bounds a whole scan to a few MB on the wire, whatever the link speed); lite measurements keep their own cache
     \\      --prefer <name>            domain tests only: race just this provider's candidates (cloudflare | cf | fastly | ...)
     \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor
+    \\      --domains <path>           a custom domain table (TSV: name, tab, provider) instead of the built-in one
     \\      --config <path>            provider config (spinip.json): the candidate list for a preset
     \\      --concurrency <n>          max parallel probes (default 128)
     \\      --tsv                      wide TSV: one row per target — preset, top1..3, dns default, on, status
@@ -71,6 +79,13 @@ const usage =
     \\host, measured with the same funnel, so pinned-vs-default reads as a
     \\direct row comparison.
     \\
+    \\What `spinip apply` accelerates by default: the names in the domain
+    \\table — cloudflare (12), fastly (7), cloudfront (6), github (3),
+    \\bunny (1), frontdoor (1) — plus every name each service is reached by
+    \\— github (3), hf (3), jsdelivr, cdnjs, steam, epic, riot. The table
+    \\is a file in the repository (src/domains.tsv) and `spinip domains`
+    \\prints it; `--domains <file>` uses another one.
+    \\
     \\`apply` pins a hostname: the edge is written against the name you
     \\asked for, so the speed that was measured lands on the traffic you
     \\actually make. With no name it pins the whole built-in service set —
@@ -93,7 +108,7 @@ const usage =
     \\
 ;
 
-const Action = enum { apply, check, clean, service, info, host, site, @"test" };
+const Action = enum { apply, check, clean, service, info, host, site, speedtest, domains };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -244,6 +259,23 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 return 1;
             };
         },
+        .domains => {
+            const table = try loadTable(init, arena, parsed.domains_file);
+            try out.print("{s:<12} {s:<44} {s}\n", .{ "provider", "names", "count" });
+            for (try table.providers(arena)) |p| {
+                const names = try table.namesFor(arena, p);
+                var line: std.ArrayList(u8) = .empty;
+                for (names, 0..) |n, i| {
+                    if (i > 0) try line.appendSlice(arena, " ");
+                    try line.appendSlice(arena, n);
+                }
+                try out.print("{s:<12} {s:<44} {d}\n", .{ p, line.items, names.len });
+            }
+            try out.print("\n{d} names, {d} providers · spinip --domains <file> uses another table\n", .{
+                table.entries.len,
+                (try table.providers(arena)).len,
+            });
+        },
         .site => {
             for (sites.all) |svc| {
                 // Every name the service is reached by: a hosts entry
@@ -257,7 +289,7 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 try out.print("{s:<12} {s:<56} {s:<26} {s}\n", .{ svc.name, names.items, svc.path, svc.what });
             }
         },
-        .@"test" => {
+        .speedtest => {
             const home = init.environ_map.get("HOME");
             var home_dir: ?Io.Dir = if (home) |h| Io.Dir.openDirAbsolute(init.io, h, .{}) catch null else null;
             defer if (home_dir) |*d| d.close(init.io);
@@ -507,21 +539,41 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             var emitter = Emitter{ .mode = mode, .verbosity = verbosity, .arena = arena, .out = out, .now = now };
             var pins: std.ArrayList(atomic.Entry) = .empty;
 
-            // Named hosts first. Then the whole built-in service set —
-            // every name each service is reached by — because a run with
-            // no name is a run that accelerates the services spinip knows.
+            // What to pin, in the order the reader named it:
+            //   a hostname      — measured on its own
+            //   a service name  — every name that service is reached by
+            //   a provider      — every name the domain table gives it
+            //   a group         — the providers in it
+            //   nothing         — the whole set: the table and the services
             var targets: std.ArrayList([]const u8) = .empty;
-            for (parsed.domainSlice()) |host| try targets.append(arena, host);
+            for (parsed.domainSlice()) |host| try appendTarget(arena, &targets, host);
+            for (parsed.serviceSlice()) |svc_name| {
+                const svc = sites.find(svc_name) orelse continue;
+                for (svc.names) |n| try appendTarget(arena, &targets, n);
+            }
+            const table = try loadTable(init, arena, parsed.domains_file);
+            for (parsed.presetSlice()) |alias| {
+                if (cidr.isGroup(alias)) {
+                    for (cidr.presets) |pr| {
+                        if (!std.mem.eql(u8, pr.group, alias)) continue;
+                        for (try table.namesFor(arena, pr.name)) |n| try appendTarget(arena, &targets, n);
+                    }
+                } else if (cidr.findPreset(alias)) |pr| {
+                    for (try table.namesFor(arena, pr.name)) |n| try appendTarget(arena, &targets, n);
+                }
+            }
             if (parsed.site) |d| {
-                try targets.append(arena, d);
-                for (try siteNames(init, arena, d, probe_out)) |n| try targets.append(arena, n);
+                try appendTarget(arena, &targets, d);
+                for (try siteNames(init, arena, d, probe_out)) |n| try appendTarget(arena, &targets, n);
             }
             if (targets.items.len == 0) {
+                // The default is the whole set: every name the domain
+                // table knows, every name each service is reached by, and
+                // whatever this machine had pinned before.
+                for (table.entries) |e| try appendTarget(arena, &targets, e.name);
                 for (sites.all) |svc| {
                     for (svc.names) |n| try appendTarget(arena, &targets, n);
                 }
-                // Whatever else this machine had pinned stays in the set:
-                // a name the user pinned by hand is refreshed too.
                 const existing = atomic.listPins(init.io, arena) catch &[_]atomic.Entry{};
                 for (existing) |p| {
                     // A pin of a provider's own site is left alone: it is
@@ -962,6 +1014,13 @@ const Parsed = struct {
     mode_flag: ?Mode = null,
     service_cmd: service.Command = .start,
     domains: [64][]const u8 = undefined,
+    /// Service names given on the command line: `spinip apply hf` means
+    /// every name the Hugging Face service is reached by.
+    services: [16][]const u8 = undefined,
+    n_services: usize = 0,
+    /// A custom domain table (TSV: name, tab, provider). Replaces the
+    /// table compiled into the binary.
+    domains_file: ?[]const u8 = null,
     /// Pin this domain and the names its pages load from the same edge
     /// network: a hosts entry speaks about one name, so a site is only
     /// accelerated name by name.
@@ -977,6 +1036,10 @@ const Parsed = struct {
 
     fn presetSlice(p: *const Parsed) []const []const u8 {
         return p.presets[0..p.n_presets];
+    }
+
+    fn serviceSlice(p: *const Parsed) []const []const u8 {
+        return p.services[0..p.n_services];
     }
 
     fn domainSlice(p: *const Parsed) []const []const u8 {
@@ -1036,6 +1099,9 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
                     return missing(errors, &p, "unknown preset '{s}' ({s})\n", .{ v, names });
                 }
             }
+        } else if (is(arg, "--domains")) {
+            const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --domains\n", .{});
+            p.domains_file = v;
         } else if (is(arg, "--site")) {
             const v = valueOf(args, &i) orelse return missing(errors, &p, "missing value for --site\n", .{});
             p.site = v;
@@ -1055,14 +1121,20 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
         } else if (is(arg, "check") and p.n_domains == 0) {
             p.action = .check;
             p.action_explicit = true;
-        } else if (is(arg, "test") and p.n_domains == 0) {
-            p.action = .@"test";
+        } else if ((is(arg, "speedtest") or is(arg, "test")) and p.n_domains == 0) {
+            p.action = .speedtest;
             p.action_explicit = true;
         } else if (is(arg, "info") and p.n_domains == 0) {
             p.action = .info;
             p.action_explicit = true;
         } else if (is(arg, "host") and p.n_domains == 0) {
             p.action = .host;
+            p.action_explicit = true;
+        } else if (is(arg, "domains") and p.n_domains == 0) {
+            p.action = .domains;
+            p.action_explicit = true;
+        } else if (is(arg, "domains") and p.n_domains == 0) {
+            p.action = .domains;
             p.action_explicit = true;
         } else if (is(arg, "site") and p.n_domains == 0) {
             p.action = .site;
@@ -1101,6 +1173,10 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
                     p.domains[p.n_domains] = svc.names[0];
                     p.paths[p.n_domains] = svc.path;
                     p.n_domains += 1;
+                    if (p.n_services < p.services.len) {
+                        p.services[p.n_services] = svc.name;
+                        p.n_services += 1;
+                    }
                 },
                 .domain => {
                     const host = stripToDomain(arg);
@@ -1126,14 +1202,12 @@ fn parseArgs(args: []const []const u8, errors: *Io.Writer, cfg: config.Config) !
     // read-only verbs into the speedtest. apply still refuses — pinning a
     // bare domain arrives with Milestone 3.
     if (p.n_domains > 0) {
-        if (p.action == .info or p.action == .check) p.action = .@"test";
+        if (p.action == .info or p.action == .check) p.action = .speedtest;
     }
-    // apply pins a hostname: a hosts entry speaks about exactly one name,
-    // so a provider is not something it can pin. Measuring a provider is
-    // `check`'s job.
-    if (p.action == .apply and p.n_presets > 0)
-        return missing(errors, &p, "apply pins a hostname, not a provider — `spinip check {s}` measures one\n", .{p.presets[0]});
-    if (p.action == .@"test" and p.n_domains == 0)
+    // apply takes names: a hostname, a service, a provider or a group.
+    // A provider means "every name the domain table gives it" — the
+    // names that provider answers for, not the provider's own site.
+    if (p.action == .speedtest and p.n_domains == 0)
         return missing(errors, &p, "test needs at least one domain, e.g. `spinip test github.com`\n", .{});
     // --prefer narrows a domain test's race; everywhere else it has nothing
     // to say (a preset already is one provider).
@@ -1551,6 +1625,18 @@ fn judgePin(best: prober.Result, base: ?prober.Result, pool: []const prober.Resu
     // One of them has no bandwidth to compare: the handshake decides.
     if (best.tls_ms <= b.tls_ms) return .pin;
     return .slower_handshake;
+}
+
+/// The domain table in hand: the one compiled into the binary, or the
+/// custom file that replaces it.
+fn loadTable(init: std.process.Init, arena: std.mem.Allocator, path: ?[]const u8) !domtable.Table {
+    const file = path orelse return domtable.Table.parse(arena, domtable.Table.builtin);
+    const cwd = Io.Dir.cwd();
+    const text = cwd.readFileAlloc(init.io, file, arena, .limited(8 << 20)) catch |err| {
+        std.debug.print("spinip: reading {s} failed: {s}\n", .{ file, @errorName(err) });
+        return error.CannotReadTable;
+    };
+    return domtable.Table.parse(arena, text);
 }
 
 /// Add a name to the target list, once. Two services can share a host —
@@ -2564,11 +2650,11 @@ test "an explicit verb keeps its meaning next to --force" {
 
 test "a bare domain routes into the speedtest; apply pins a hostname" {
     const p1 = try parseOk(&.{ "spinip", "github.com" });
-    try std.testing.expectEqual(Action.@"test", p1.action);
+    try std.testing.expectEqual(Action.speedtest, p1.action);
     try std.testing.expectEqual(@as(usize, 1), p1.n_domains);
 
     const p2 = try parseOk(&.{ "spinip", "test", "github.com", "https://hf.co/x" });
-    try std.testing.expectEqual(Action.@"test", p2.action);
+    try std.testing.expectEqual(Action.speedtest, p2.action);
     try std.testing.expectEqual(@as(usize, 2), p2.n_domains);
     try std.testing.expectEqualStrings("hf.co", p2.domains[1]);
 

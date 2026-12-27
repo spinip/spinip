@@ -1,0 +1,34 @@
+# The domain table: which names the built-in providers serve.
+# One name per line, a tab, and the provider whose edges answer for it.
+# Measured by resolving the name and reading the address back (2026-12-28).
+# A custom table replaces this one: spinip --domains <file> ...
+bunny.net	bunny
+api.cloudflare.com	cloudflare
+cdnjs.cloudflare.com	cloudflare
+cloudflare.com	cloudflare
+dash.cloudflare.com	cloudflare
+discord.com	cloudflare
+discordapp.com	cloudflare
+npmjs.com	cloudflare
+pages.dev	cloudflare
+registry.npmjs.org	cloudflare
+twitter.com	cloudflare
+workers.dev	cloudflare
+x.com	cloudflare
+aws.amazon.com	cloudfront
+cdn-lfs-eu-1.hf.co	cloudfront
+cdn-lfs-us-1.hf.co	cloudfront
+cdn-lfs-us-2.hf.co	cloudfront
+huggingface.co	cloudfront
+transfer.xethub.hf.co	cloudfront
+cdn.jsdelivr.net	fastly
+etsy.com	fastly
+fastly.com	fastly
+files.pythonhosted.org	fastly
+paypal.com	fastly
+pypi.org	fastly
+reddit.com	fastly
+microsoft.com	frontdoor
+codeload.github.com	github
+github.com	github
+objects.githubusercontent.com	github

@@ -90,6 +90,9 @@ expect_stdout "$( "$SPINIP" --version | cut -d' ' -f2 | cut -d. -f1 )" "--versio
 expect_exit 0 "--help exits 0" --help
 expect_stdout "Usage:" "--help shows the usage"
 expect_stdout "spinip apply" "--help lists apply"
+expect_stdout "spinip speedtest" "--help lists speedtest"
+expect_stdout "spinip domains" "--help lists domains"
+expect_stdout "What \`spinip apply\` accelerates by default" "--help says what the default accelerates"
 
 # ------------------------------------------------------------ usage errors
 # Every usage error is exit 2 and says why on stderr. stdout stays empty:
@@ -119,8 +122,12 @@ expect_stderr "unknown service command" "an unknown service command says so"
 expect_exit 2 "test without a domain is rejected" test
 expect_stderr "needs at least one domain" "test without a domain says so"
 
-expect_exit 2 "apply with a provider is refused" apply cloudflare
-expect_stderr "apply pins a hostname" "apply with a provider says so"
+expect_exit 2 "apply with an unknown name is refused" apply nonsense
+expect_stderr "neither a preset" "apply with an unknown name says so"
+
+expect_exit 0 "domains exits 0" domains
+expect_stdout "cloudflare" "the table names a provider"
+expect_stdout "cdnjs.cloudflare.com" "the table names the names"
 
 expect_exit 2 "--prefer without a domain is rejected" --prefer cloudflare info
 expect_stderr "--prefer applies to domain tests" "--prefer without a domain says so"
