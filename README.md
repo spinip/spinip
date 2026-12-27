@@ -20,6 +20,10 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 
 A hosts entry speaks about exactly one name, so the pin target is a **hostname**: `spinip apply github.com` races the edges that actually serve `github.com` — the resolver's own answer plus the edges of the providers that carry it — and writes the winner against that name. A provider's own site (`speed.cloudflare.com`) is not a pin target: pinning it would speed up nothing you visit. `spinip check <provider>` still measures a provider; it just never writes.
 
+**Two paths, and the difference is what the run costs.** A name you spell out is measured on its own: its own DNS answer, its own race. A **provider** is the macro: one edge is measured for that provider, and every name the domain table gives it is checked against that edge **one by one** — the edge has to answer for the name (a handshake with the name's own SNI), and the pin is only written when it beats the resolver's own answer. That is the shape the Cloudflare IP tools use — one address, every name the provider answers for — with the check they skip.
+
+**The domain table** (`src/domains.tsv`, printed by `spinip domains`) is the list of names per provider: one name, a tab, and the provider whose edges answer for it. Every line was measured by resolving the name and reading the address back. A custom table replaces it: `spinip --domains <file> apply`.
+
 **`spinip apply` with no name pins a whole set of services** — the built-in library (`spinip site` lists them), every name each service is reached by, plus whatever this machine had pinned before. GitHub is three names — `github.com`, `objects.githubusercontent.com`, `codeload.github.com` — because a hosts entry speaks about one name; Hugging Face is three more (`huggingface.co`, `transfer.xethub.hf.co`, `cdn-lfs-us-1.hf.co`). Each name is measured on its own, so a name that has a faster edge of its own gets it — a service's other door is not forced onto the first door's edge, which can be much slower for it.
 
 **Accelerating a site means accelerating the names it loads.** A hosts entry speaks about one name, so `spinip apply --site example.com` reads the page, takes the hostnames it points at, and keeps the ones the same edge network serves (the provider is read off the resolved addresses — the published ranges — so it costs one lookup and no probing). Those names are then pinned by the same measurement as any other hostname.
@@ -69,6 +73,8 @@ spinip test github.com hf.co # speedtest: DoH-resolve, find which CDNs serve it,
 spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
 spinip check --lite          # metered link: cap every download at the first 64 KiB
+spinip speedtest cdn.jsdelivr.net  # speedtest any site (spinip test is the short spelling)
+spinip domains                # list the domain table: the names each provider answers for
 spinip test cdn.jsdelivr.net --prefer cloudflare   # race just one provider's candidates
 spinip --config spinip.json  # your own candidate list, measured as given
 spinip -v                    # the table view (default: compact tree); -V lists everything live

@@ -601,7 +601,7 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             for (macro.items) |group| {
                 const def = cidr.findPreset(group.provider) orelse continue;
                 const edge = try providerBestEdge(init, arena, def, home_dir, probe_out, concurrency, max_body) orelse continue;
-                try pinProviderNames(init, arena, def, edge, group.names, &pins, probe_out, max_body);
+                try pinProviderNames(init, arena, def, edge, group.names, &pins, max_body);
             }
 
             for (precise.items) |host| {
@@ -1712,36 +1712,103 @@ fn pinProviderNames(
     edge: Edge,
     names: []const []const u8,
     pins: *std.ArrayList(atomic.Entry),
-    probe_out: *Io.Writer,
     max_body: u64,
 ) !void {
+    if (names.len == 0) return;
     var ip_buf: [16]u8 = undefined;
     const edge_text = try arena.dupe(u8, cidr.formatIp4(edge.ip, &ip_buf));
-    for (names) |name| {
+    const rate_text = try rate(arena, edge.mbps, edge.mbps_known);
+
+    // The names are checked in parallel: a table with thousands of them
+    // would take an hour one at a time, and they are independent checks.
+    const workers: usize = @min(names.len, 16);
+    var shared = PinShared{
+        .io = init.io,
+        .edge = edge,
+        .edge_text = edge_text,
+        .rate = rate_text,
+        .provider = def.name,
+        .names = names,
+        .max_body = max_body,
+        .results = try arena.alloc(?atomic.Entry, names.len),
+    };
+    @memset(shared.results, null);
+
+    // Each worker owns an arena that outlives it: the entries it writes
+    // point into it, and they are read after the join.
+    var arenas: [16]std.heap.ArenaAllocator = undefined;
+    for (0..workers) |w| arenas[w] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer for (0..workers) |w| arenas[w].deinit();
+
+    var threads: [16]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..workers) |w| {
+        threads[w] = std.Thread.spawn(.{}, pinWorker, .{ &shared, w, workers, &arenas[w] }) catch break;
+        spawned += 1;
+    }
+    for (0..spawned) |w| threads[w].join();
+    for (0..workers) |w| pinWorker(&shared, w, workers, &arenas[w]);
+
+    // The entries are copied into the caller's arena while the workers'
+    // arenas are still alive; they die with this function.
+    for (shared.results) |r| {
+        if (r) |e| {
+            try pins.append(arena, .{
+                .owner = try arena.dupe(u8, e.owner),
+                .ip = try arena.dupe(u8, e.ip),
+                .host = try arena.dupe(u8, e.host),
+                .note = try arena.dupe(u8, e.note),
+            });
+        }
+    }
+}
+
+/// The work one pin worker does for the names it owns.
+const PinShared = struct {
+    io: Io,
+    edge: Edge,
+    edge_text: []const u8,
+    rate: []const u8,
+    provider: []const u8,
+    names: []const []const u8,
+    max_body: u64,
+    results: []?atomic.Entry,
+};
+
+fn pinWorker(sh: *PinShared, worker: usize, workers: usize, arena_state: *std.heap.ArenaAllocator) void {
+    const arena = arena_state.allocator();
+
+    var i = worker;
+    while (i < sh.names.len) : (i += workers) {
+        const name = sh.names[i];
         const path = resolvePath(name, name);
         // Does the edge answer for this name? One handshake with the
         // name's own SNI: a provider edge carries the names it serves,
         // and nothing else.
-        const ms = prober.verifyProbe(init.io, arena, edge.ip, name) orelse continue;
+        const ms = prober.verifyProbe(sh.io, arena, sh.edge.ip, name) orelse continue;
         // The resolver's own answer, measured the same way — the bar a
         // pin has to clear.
-        const res = doh.resolveDomain(init.io, arena, name, probe_out) catch continue;
+        var discard_buf: [8]u8 = undefined;
+        var discarding: Io.Writer.Discarding = .init(&discard_buf);
+        const res = doh.resolveDomain(sh.io, arena, name, &discarding.writer) catch continue;
         if (res.ips.len == 0) continue;
-        const base = prober.measureOne(init.io, arena, res.ips[0], name, path, max_body);
+        const base = prober.measureOne(sh.io, arena, res.ips[0], name, path, sh.max_body);
         if (base) |b| {
-            if (edge.mbps_known and b.bandwidth_known) {
-                const t_edge = transfer_ms(ms, edge.mbps, reference_bytes);
+            if (sh.edge.mbps_known and b.bandwidth_known) {
+                const t_edge = transfer_ms(ms, sh.edge.mbps, reference_bytes);
                 const t_base = transfer_ms(b.tls_ms, b.throughput_mbps, reference_bytes);
                 if (t_edge >= t_base) continue;
             } else if (ms > b.tls_ms * 1.2) {
                 continue;
             }
         }
-        const note = if (edge.colo.len > 0)
-            try std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s} {s}", .{ def.name, ms, try rate(arena, edge.mbps, edge.mbps_known), edge.colo })
+        const note = if (sh.edge.colo.len > 0)
+            std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s} {s}", .{ sh.provider, ms, sh.rate, sh.edge.colo }) catch continue
         else
-            try std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s}", .{ def.name, ms, try rate(arena, edge.mbps, edge.mbps_known) });
-        try pins.append(arena, .{ .owner = name, .ip = edge_text, .host = name, .note = note });
+            std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s}", .{ sh.provider, ms, sh.rate }) catch continue;
+        const owner = arena.dupe(u8, name) catch continue;
+        const host = arena.dupe(u8, name) catch continue;
+        sh.results[i] = .{ .owner = owner, .ip = sh.edge_text, .host = host, .note = note };
     }
 }
 
