@@ -20,6 +20,8 @@ CDN front doors are Anycast: the same hostname is served by many edge IPs, and t
 
 A hosts entry speaks about exactly one name, so the pin target is a **hostname**: `spinip apply github.com` races the edges that actually serve `github.com` — the resolver's own answer plus the edges of the providers that carry it — and writes the winner against that name. A provider's own site (`speed.cloudflare.com`) is not a pin target: pinning it would speed up nothing you visit. `spinip check <provider>` still measures a provider; it just never writes.
 
+A pin is weighed on **both** axes. A handshake is paid on every request; a bandwidth only matters once there are bytes to move — so the two are added up over a **one-megabyte reference transfer**, and the winner is pinned when it delivers that sooner. An edge that answers 154 ms later but downloads 7× faster still wins a megabyte (1.09 s against 6.13 s); an edge that is slower on both axes does not. The verdict says so in the same terms: `tls 2.2× slower (288 vs 134 ms) · bandwidth 7.4× more (10.5 vs 1.4 Mb/s) · a 1 MB transfer takes 1.09 s vs 6.13 s`.
+
 - **Zero daemon** — runs once, exits; nothing of spinip stays resident. The optional `service` verb only registers a schedule with your OS's own service manager (launchd / systemd / schtasks). Privilege escalation happens only at the explicit `apply` write — a bare `spinip` never escalates.
 - **Tiny, dependency-free** — no third-party packages at all; one binary per platform, 1.1 MB on macOS and 1.5 MB on Linux, where it is statically linked and needs no libc.
 - **Three sources of candidates**:
