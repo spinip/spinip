@@ -597,14 +597,29 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 var entry: ?atomic.Entry = null;
                 if (results.len > 0) {
                     const best = results[0];
-                    if (worthPinningHost(best, baseline, results)) {
-                        var ip_buf: [16]u8 = undefined;
-                        entry = try hostPinEntry(arena, host, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.bandwidth_known, best.coloSlice());
-                    } else {
-                        note = try joinNotes(arena, &[_][]const u8{
+                    switch (judgePin(best, baseline, results)) {
+                        .pin => {
+                            var ip_buf: [16]u8 = undefined;
+                            entry = try hostPinEntry(arena, host, cidr.formatIp4(best.ip, &ip_buf), best.tls_ms, best.throughput_mbps, best.bandwidth_known, best.coloSlice());
+                        },
+                        .pool_even => note = try joinNotes(arena, &[_][]const u8{
                             "the pool is even — every edge measures the same, so a pin would change nothing",
                             note,
-                        });
+                        }),
+                        .slower_than_default => note = try joinNotes(arena, &[_][]const u8{
+                            try std.fmt.allocPrint(arena, "the dns default downloads faster ({d:.1} vs {d:.1} Mb/s) — not pinned", .{
+                                if (base) |x| x.mbps else 0,
+                                best.throughput_mbps,
+                            }),
+                            note,
+                        }),
+                        .slower_handshake => note = try joinNotes(arena, &[_][]const u8{
+                            try std.fmt.allocPrint(arena, "the winner answers later ({d:.0} vs {d:.0} ms) and has no bandwidth to make up for it — not pinned", .{
+                                best.tls_ms,
+                                if (base) |x| x.tls_ms else 0,
+                            }),
+                            note,
+                        }),
                     }
                 }
                 if (entry) |e| try pins.append(arena, e);
@@ -706,18 +721,17 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                 }
                 if (entry) |e| {
                     if (try revalidatePreset(init, arena, home_dir.?, def, e, &sections, probe_out, max_body)) |best| {
+                        // The re-verification printed this ranking already.
+                        // The verdict against the dns default belongs on that
+                        // same section — a second copy of the same rows
+                        // would print the provider twice.
                         const base = baselineFromCache(arena, e.baseline);
                         if (!worthPinning(best.throughput_mbps, best.throughput_mbps > 0, if (base) |b| b.mbps else 0, if (base) |b| b.mbps_known else false)) {
                             if (base) |b| {
-                                try sections.append(arena, .{
-                                    .kind = .ranking,
-                                    .preset = def.name,
-                                    .source = "revalidate",
-                                    .status = "degraded-recovered",
-                                    .scanned_at = now,
-                                    .rows = try rowsFromCache(arena, e.results),
-                                    .baseline = b,
-                                    .note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s)", .{ b.mbps, best.throughput_mbps }),
+                                const last = sections.items.len - 1;
+                                sections.items[last].note = try joinNotes(arena, &[_][]const u8{
+                                    sections.items[last].note,
+                                    try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s)", .{ b.mbps, best.throughput_mbps }),
                                 });
                             }
                         }
@@ -750,7 +764,10 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                         const base_mbps = if (baseline.result) |b| b.throughput_mbps else 0;
                         const base_known = if (baseline.result) |b| b.bandwidth_known else false;
                         if (!worthPinning(best.throughput_mbps, best.bandwidth_known, base_mbps, base_known) and base_known) {
-                            sections.items[sections.items.len - 1].note = try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s)", .{ base_mbps, best.throughput_mbps });
+                            sections.items[sections.items.len - 1].note = try joinNotes(arena, &[_][]const u8{
+                                sections.items[sections.items.len - 1].note,
+                                try std.fmt.allocPrint(arena, "the dns default is faster ({d:.1} vs {d:.1} Mb/s)", .{ base_mbps, best.throughput_mbps }),
+                            });
                         }
                     }
                 } else |err| {
@@ -1448,30 +1465,68 @@ fn isProviderName(name: []const u8) bool {
     return false;
 }
 
+/// The size a pin is judged on: one megabyte. Below it the handshake
+/// decides what a request feels like, above it the bandwidth does — so a
+/// megabyte is where the two axes meet, and every verdict says so.
+pub const reference_bytes: f64 = 1024 * 1024;
+
+/// How long a transfer of `bytes` takes over this edge: the handshake,
+/// then the bytes.
+fn transfer_ms(tls_ms: f64, mbps: f64, bytes: f64) f64 {
+    if (!(mbps > 0)) return std.math.inf(f64);
+    return tls_ms + bytes * 8 / (mbps * 1000);
+}
+
+/// What a pin would buy, and what it would cost.
+pub const PinVerdict = enum {
+    /// The winner delivers the reference transfer sooner — pin it.
+    pin,
+    /// The resolver's own edge is also the best one, and the pool around
+    /// it is even: a pin would change nothing.
+    pool_even,
+    /// The resolver's answer downloads faster — a pin would slow the site.
+    slower_than_default,
+    /// The winner answers later, and there is no bandwidth to make up for
+    /// it — a pin would add latency to every request.
+    slower_handshake,
+};
+
 /// Is the measured edge worth pinning for this host?
 ///
-/// The bar is the resolver's own answer: a pin that is worse than what
-/// DNS hands out is not a win. But DNS hands out a *pool* — without a pin,
-/// a rotation may drop the reader on its slowest member. When the pool is
-/// uneven, pinning the best edge removes that risk, so even the
-/// resolver's own edge is worth pinning.
-fn worthPinningHost(best: prober.Result, base: ?prober.Result, pool: []const prober.Result) bool {
-    const b = base orelse return true;
-    if (best.bandwidth_known and b.bandwidth_known) {
-        if (best.throughput_mbps < b.throughput_mbps) return false;
-    } else if (best.tls_ms > b.tls_ms * 1.2) {
-        return false;
-    }
-    if (!std.mem.eql(u8, &best.ip, &b.ip)) return true;
-    for (pool) |r| {
-        if (std.mem.eql(u8, &r.ip, &best.ip)) continue;
-        if (r.bandwidth_known and best.bandwidth_known) {
-            if (r.throughput_mbps < best.throughput_mbps * 0.8) return true;
-        } else if (r.tls_ms > best.tls_ms * 1.5) {
-            return true;
+/// Two axes, and both of them count: the handshake is paid on every
+/// request, the bandwidth only matters once there are bytes to move. The
+/// arbiter is the reference transfer — a megabyte — because that is where
+/// the two meet. A winner that is 2× slower to handshake but 7× faster to
+/// download still delivers a megabyte sooner, and a winner that is slower
+/// on both axes never does.
+///
+/// DNS hands out a *pool*, though: without a pin, a rotation may drop the
+/// reader on its slowest member. When the pool is uneven, pinning the
+/// best edge removes that risk, so even the resolver's own edge is worth
+/// pinning.
+fn judgePin(best: prober.Result, base: ?prober.Result, pool: []const prober.Result) PinVerdict {
+    const b = base orelse return .pin;
+    if (std.mem.eql(u8, &best.ip, &b.ip)) {
+        for (pool) |r| {
+            if (std.mem.eql(u8, &r.ip, &best.ip)) continue;
+            if (r.bandwidth_known and best.bandwidth_known) {
+                if (r.throughput_mbps < best.throughput_mbps * 0.8) return .pin;
+            } else if (r.tls_ms > best.tls_ms * 1.5) {
+                return .pin;
+            }
         }
+        return .pool_even;
     }
-    return false;
+    if (best.bandwidth_known and b.bandwidth_known) {
+        const t_best = transfer_ms(best.tls_ms, best.throughput_mbps, reference_bytes);
+        const t_base = transfer_ms(b.tls_ms, b.throughput_mbps, reference_bytes);
+        if (t_best < t_base) return .pin;
+        if (best.throughput_mbps < b.throughput_mbps) return .slower_than_default;
+        return .slower_handshake;
+    }
+    // One of them has no bandwidth to compare: the handshake decides.
+    if (best.tls_ms <= b.tls_ms) return .pin;
+    return .slower_handshake;
 }
 
 /// The dns-default measurement: the first answer DoH returns for `host`,
@@ -1992,17 +2047,21 @@ fn renderTree(out: *Io.Writer, s: Section) !void {
         if (has_dns and i + 1 == leaves) {
             const b = s.baseline.?;
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[2m🌐 dns {s:<16} {d:>5.0}ms {s:>10} {s}{s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo, "" });
+            // The label is followed by a tab, not by spaces: the tree's
+            // emoji are one or two columns wide depending on the
+            // terminal, and only the terminal knows which. A tab stop
+            // puts every row's address in the same column either way.
+            try out.print("  {s} \x1b[2m🌐 dns\t{s:<16} {d:>5.0}ms {s:>10} {s}{s}\x1b[0m\n", .{ branch, b.ip, b.tls_ms, mbpsCell(b.mbps_known, b.mbps, mbps_buf[0..]), b.colo, "" });
         } else if (i == 0) {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, "" });
+            try out.print("  {s} \x1b[32m\x1b[1m⚡ best\x1b[0m\t{s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, "" });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         } else {
             const r = s.rows[i];
             var mbps_buf: [32]u8 = undefined;
-            try out.print("  {s} alt    {s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, "" });
+            try out.print("  {s} alt\t{s:<16} {d:>5.0}ms {s:>10} {s}{s}", .{ branch, r.ip, r.tls_ms, mbpsCell(r.mbps_known, r.mbps, mbps_buf[0..]), r.colo, "" });
             if (s.is_domain and r.cdn.len > 0) try out.print(" \x1b[2m{s}\x1b[0m", .{r.cdn});
             try out.writeAll("\n");
         }
@@ -2044,6 +2103,15 @@ fn printVerdict(arena: std.mem.Allocator, out: *Io.Writer, s: Section) !void {
             bw_part = try std.fmt.allocPrint(arena, "bandwidth on par ({d:.1} vs {d:.1} Mb/s)", .{ best.mbps, b.mbps });
         }
     }
+    // The two axes trade against each other, so the verdict says what the
+    // trade is worth: how long the reference transfer takes on each edge.
+    var transfer_part: ?[]const u8 = null;
+    if (b.mbps > 0 and best.mbps > 0) {
+        const t_best = transfer_ms(best.tls_ms, best.mbps, reference_bytes);
+        const t_base = transfer_ms(b.tls_ms, b.mbps, reference_bytes);
+        winning = t_best < t_base;
+        transfer_part = try std.fmt.allocPrint(arena, "a 1 MB transfer takes {d:.2} s vs {d:.2} s", .{ t_best / 1000, t_base / 1000 });
+    }
     if (tls_part != null or bw_part != null) {
         const color = if (winning) "\x1b[1m\x1b[32m" else "\x1b[1m\x1b[33m";
         // Nothing is pinned by a ranking any more — a provider scan never
@@ -2053,6 +2121,7 @@ fn printVerdict(arena: std.mem.Allocator, out: *Io.Writer, s: Section) !void {
         try out.print("  {s}⚡ {s} vs dns default", .{ color, subject });
         if (tls_part) |p| try out.print(" · {s}", .{p});
         if (bw_part) |p| try out.print(" · {s}", .{p});
+        if (transfer_part) |p| try out.print(" · {s}", .{p});
         try out.writeAll("\x1b[0m\n");
     }
 }
@@ -2516,8 +2585,11 @@ test "renderers agree on the section structure" {
         for (sections) |s| try em.emit(s);
         try em.done();
         const text = buf.written();
-        try testing.expect(std.mem.indexOf(u8, text, "├─ \x1b[32m\x1b[1m⚡ best\x1b[0m 104.18.39.127") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "└─ \x1b[2m🌐 dns 172.64.35.99") != null);
+        // The tree's columns are separated by a tab: the emoji are one or two
+        // columns wide depending on the terminal, and only the terminal
+        // knows which.
+        try testing.expect(std.mem.indexOf(u8, text, "├─ \x1b[32m\x1b[1m⚡ best\x1b[0m\t104.18.39.127") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "└─ \x1b[2m🌐 dns\t172.64.35.99") != null);
         try testing.expect(std.mem.indexOf(u8, text, "⚡ best vs dns default") != null);
         try testing.expect(std.mem.indexOf(u8, text, "-V for the full table") == null);
     }
