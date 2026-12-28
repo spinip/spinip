@@ -132,6 +132,34 @@ The same file can also give a hostname its own candidate list
    megabyte (1.09 s against 6.13 s), and one that is slower on both axes
    does not. The verdict line prints the trade in the same terms.
 
+### Look before you write
+
+`plan` measures exactly what `apply` measures and writes **nothing** — the
+hosts file stays as it is. Use it to see the block, keep it, install it
+later:
+
+```sh
+spinip plan github                # print the block it would write
+spinip plan --out ~/spinip.hosts  # save it
+sudo spinip install ~/spinip.hosts # put it in place, one command, no measuring again
+```
+
+`spinip apply` is the same thing with the write done for you — one command,
+and the only privileged step in the tool.
+
+### The defaults, stated
+
+- **`spinip apply` with no name** covers everything spinip knows: every
+  name in the domain table, every name each service is reached by, and
+  whatever this machine had pinned before.
+- **Every name is checked** against the edge it is pinned to. `--no-verify`
+  skips that check: seconds instead of minutes, and unproven.
+- **A pin is written only when it beats the resolver's own answer** —
+  weighed over a one-megabyte transfer, so both the handshake and the
+  bandwidth count.
+- **Only `spinip apply` and `spinip install` write `/etc/hosts`.** Every
+  other verb is read-only, and a bare `spinip` never escalates.
+
 ### The rest of the verbs
 
 ```sh

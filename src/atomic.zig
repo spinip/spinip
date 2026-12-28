@@ -48,6 +48,46 @@ pub fn writeHosts(io: Io, arena: std.mem.Allocator, entries: []const Entry, home
     return writeHostsDropping(io, arena, entries, home, &.{});
 }
 
+/// Put a generated block into the hosts file. The text is a hosts file
+/// with spinip's markers; its block replaces the one in /etc/hosts, and
+/// everything outside the markers there is left untouched.
+pub fn installBlock(io: Io, arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) !Outcome {
+    var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
+    defer etc.close(io);
+
+    const base = std.fs.path.basename(hosts_path);
+    const span = try findBlock(text) orelse return error.NoBlock;
+    const block = text[span.start..span.end];
+
+    const content = etc.readFileAlloc(io, base, arena, .limited(8 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    const old = try findBlock(content);
+    const eol = lineEndingOf(content);
+    const added = if (old) |sp| sp.added_newline else (content.len > 0 and content[content.len - 1] != '\n');
+    const new_content = try splice(arena, content, old, block, added);
+    if (std.mem.eql(u8, new_content, content)) return .unchanged;
+    storeDirect(io, etc, base, new_content) catch |err| switch (err) {
+        error.AccessDenied => try storeSudo(io, arena, hosts_path, new_content, home),
+        else => return err,
+    };
+    _ = eol;
+    return .written;
+}
+
+/// The block as it would be written, without writing it: the same
+/// markers, the same lines, the same preservation of what is already
+/// there — just text. A caller can show it, diff it, or write it into a
+/// file of its own.
+pub fn blockText(io: Io, arena: std.mem.Allocator, entries: []const Entry, drop: []const []const u8) ![]const u8 {
+    var etc = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(hosts_path) orelse "/", .{});
+    defer etc.close(io);
+
+    const p = try plan(io, arena, etc, std.fs.path.basename(hosts_path), entries, drop);
+    return p.new_content;
+}
+
 /// The same write, but a line owned by `drop` is taken out of the block
 /// instead of being preserved. The pin model changed once: a hosts entry
 /// speaks about the name written on it, so a provider's own site is not a

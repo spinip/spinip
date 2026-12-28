@@ -102,6 +102,13 @@ Plus **your own list** — the names you actually use, written down:
   (`--no-verify` turns the check off, the way the CF IP tools do it:
   seconds instead of minutes, and unproven).
 
+### Look before you write
+
+`plan` and `apply` measure the same thing; `plan` writes nothing. The
+block can be printed, saved, read, edited — and installed later with one
+command that measures nothing again. A tool that edits `/etc/hosts` should
+be able to show you what it would do first.
+
 ### The run speaks
 
 A run over thousands of names takes minutes, so it says what it is doing
