@@ -4,6 +4,10 @@
 `/etc/hosts`. It is a Zig CLI, and the same code is also a shared library
 that SQLite and DuckDB can load.
 
+- `DESIGN.md` — why the tool has the shape it has: the four facts, the
+  ladder, the two paths, the decisions and what was deliberately left
+  out. Change it when a decision changes, not when the code moves.
+
 ## The code
 
 - `src/main.zig` — the CLI. The verbs live in one dispatch; the shared

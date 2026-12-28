@@ -14,6 +14,10 @@ spinip check cloudflare      # measure a provider's edges, print the ranking
 spinip apply github.com     # pin that hostname to its fastest edge (one sudo)
 ```
 
+> The reasoning behind the shape — the ladder, the two paths, the two
+> knobs, and what was deliberately left out — is in
+> [DESIGN.md](DESIGN.md).
+
 ## Why
 
 CDN front doors are Anycast: the same hostname is served by many edge IPs, and the one your resolver picks is not always the fastest from your network. SpinIP benchmarks candidate IPs with **real traffic** — TCP handshake, then a real TLS handshake with SNI, then an HTTP download — and pins the winners into `/etc/hosts`, atomically and idempotently.
