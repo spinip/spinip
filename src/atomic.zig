@@ -140,7 +140,8 @@ const Plan = struct {
 };
 
 fn plan(io: Io, arena: std.mem.Allocator, base_dir: Io.Dir, sub_path: []const u8, entries: []const Entry, drop: []const []const u8) !Plan {
-    const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(1 << 20)) catch |err| switch (err) {
+    // A hosts file with a few thousand pinned names runs past a megabyte.
+    const content = base_dir.readFileAlloc(io, sub_path, arena, .limited(8 << 20)) catch |err| switch (err) {
         error.FileNotFound => "",
         else => return err,
     };

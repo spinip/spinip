@@ -74,6 +74,24 @@ fn queryWorker(sh: *QueryShared, i: usize) void {
 /// queries run in parallel, so one unreachable resolver costs its own
 /// timeout, not the sum. Fails with NoAnswers when nothing yields a
 /// usable record.
+/// One resolver, one answer: the fast path. A caller that only needs
+/// *an* address — to compare a candidate edge against what the resolver
+/// would have handed out — does not need every branch of a multi-CDN
+/// steering, and the fan-out is ten queries per name.
+pub fn resolveOne(io: Io, arena: std.mem.Allocator, domain: []const u8, progress: *Io.Writer) !Resolution {
+    _ = progress;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const ta = arena_state.allocator();
+
+    const r = resolvers[0];
+    const path = try std.fmt.allocPrint(ta, "{s}?name={s}&type=A", .{ r.query_path, domain });
+    const body = try prober.httpsGet(io, ta, r.ip, r.sni, path, "application/dns-json", request_total_ns);
+    const answers = try answersFromJson(ta, body);
+    if (answers.ips.len == 0) return error.NoAnswers;
+    return .{ .ips = try arena.dupe([4]u8, answers.ips), .aliases = try arena.dupe([]const u8, answers.aliases) };
+}
+
 pub fn resolveDomain(io: Io, arena: std.mem.Allocator, domain: []const u8, progress: *Io.Writer) !Resolution {
     // Plain queries hit every resolver; ECS queries ride the JSON /resolve
     // APIs that honor edns_client_subnet (AliDNS here — verified).

@@ -264,12 +264,15 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             try out.print("{s:<12} {s:<44} {s}\n", .{ "provider", "names", "count" });
             for (try table.providers(arena)) |p| {
                 const names = try table.namesFor(arena, p);
+                // A few names, then the count: the table has thousands of
+                // them and the point is the shape, not the list.
                 var line: std.ArrayList(u8) = .empty;
-                for (names, 0..) |n, i| {
+                for (names[0..@min(names.len, 6)], 0..) |n, i| {
                     if (i > 0) try line.appendSlice(arena, " ");
                     try line.appendSlice(arena, n);
                 }
-                try out.print("{s:<12} {s:<44} {d}\n", .{ p, line.items, names.len });
+                if (names.len > 6) try line.appendSlice(arena, " …");
+                try out.print("{s:<12} {s:<60} {d} names\n", .{ p, line.items, names.len });
             }
             try out.print("\n{d} names, {d} providers · spinip --domains <file> uses another table\n", .{
                 table.entries.len,
@@ -1721,7 +1724,7 @@ fn pinProviderNames(
 
     // The names are checked in parallel: a table with thousands of them
     // would take an hour one at a time, and they are independent checks.
-    const workers: usize = @min(names.len, 16);
+    const workers: usize = @min(names.len, 32);
     var shared = PinShared{
         .io = init.io,
         .edge = edge,
@@ -1736,11 +1739,11 @@ fn pinProviderNames(
 
     // Each worker owns an arena that outlives it: the entries it writes
     // point into it, and they are read after the join.
-    var arenas: [16]std.heap.ArenaAllocator = undefined;
+    var arenas: [32]std.heap.ArenaAllocator = undefined;
     for (0..workers) |w| arenas[w] = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer for (0..workers) |w| arenas[w].deinit();
 
-    var threads: [16]std.Thread = undefined;
+    var threads: [32]std.Thread = undefined;
     var spawned: usize = 0;
     for (0..workers) |w| {
         threads[w] = std.Thread.spawn(.{}, pinWorker, .{ &shared, w, workers, &arenas[w] }) catch break;
@@ -1781,27 +1784,20 @@ fn pinWorker(sh: *PinShared, worker: usize, workers: usize, arena_state: *std.he
     var i = worker;
     while (i < sh.names.len) : (i += workers) {
         const name = sh.names[i];
-        const path = resolvePath(name, name);
         // Does the edge answer for this name? One handshake with the
         // name's own SNI: a provider edge carries the names it serves,
         // and nothing else.
         const ms = prober.verifyProbe(sh.io, arena, sh.edge.ip, name) orelse continue;
         // The resolver's own answer, measured the same way — the bar a
-        // pin has to clear.
+        // pin has to clear. Only the handshake is compared here: a
+        // download per name would make a table with thousands of names
+        // take hours, and the handshake is the part every request pays.
         var discard_buf: [8]u8 = undefined;
         var discarding: Io.Writer.Discarding = .init(&discard_buf);
-        const res = doh.resolveDomain(sh.io, arena, name, &discarding.writer) catch continue;
+        const res = doh.resolveOne(sh.io, arena, name, &discarding.writer) catch continue;
         if (res.ips.len == 0) continue;
-        const base = prober.measureOne(sh.io, arena, res.ips[0], name, path, sh.max_body);
-        if (base) |b| {
-            if (sh.edge.mbps_known and b.bandwidth_known) {
-                const t_edge = transfer_ms(ms, sh.edge.mbps, reference_bytes);
-                const t_base = transfer_ms(b.tls_ms, b.throughput_mbps, reference_bytes);
-                if (t_edge >= t_base) continue;
-            } else if (ms > b.tls_ms * 1.2) {
-                continue;
-            }
-        }
+        const base_ms = prober.verifyProbe(sh.io, arena, res.ips[0], name) orelse continue;
+        if (ms > base_ms * 1.2) continue;
         const note = if (sh.edge.colo.len > 0)
             std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s} {s}", .{ sh.provider, ms, sh.rate, sh.edge.colo }) catch continue
         else
