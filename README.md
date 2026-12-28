@@ -58,25 +58,91 @@ On Linux the installer takes the **statically linked musl build** first — it n
 
 ## Usage
 
+spinip answers one question: **which edge should this name resolve to?** It
+measures the candidates with real traffic — TCP, then a TLS handshake with
+the name's own SNI, then a download — and writes the winner into
+`/etc/hosts`.
+
+### The ladder
+
+Start where you are. Each step up covers more names and takes longer.
+
+```sh
+spinip speedtest cdn.jsdelivr.net   # 1. how fast is this one site, from here?
+spinip apply cdn.jsdelivr.net        # 2. pin that one name to its fastest edge
+spinip apply hf                      # 3. pin every name that service is reached by
+spinip apply cloudflare              # 4. pin every name that provider answers for
+spinip apply                         # 5. pin everything spinip knows
+```
+
+| command | what it covers | what it costs |
+|---|---|---|
+| `spinip speedtest <domain>` | one site, measured, nothing written | ~10 s |
+| `spinip apply <domain>` | that one name, measured on its own | ~10 s |
+| `spinip apply <service>` | every name of a service — `hf`, `github`, `jsdelivr`, `cdnjs`, `steam`, `epic`, `riot` | ~30 s |
+| `spinip apply <provider>` | every name the domain table gives that provider | ~1 min |
+| `spinip apply` | the whole table, every service, and whatever you had pinned | ~5 min |
+| `spinip apply --no-verify` | the same, without checking each name against the edge | seconds |
+
+**Your own traffic.** The table covers the whole web; what you actually
+use is a short list. Write it down and spinip accelerates exactly that:
+
+```json
+{
+  "accelerate": ["github.com", "cdn.jsdelivr.net", "mycompany.com"]
+}
+```
+
+```sh
+spinip --config spinip.json apply
+```
+
+The same file can also give a hostname its own candidate list
+(`"hosts"`) and a provider its own addresses (`"presets"`) — see
+[Your own candidates](#your-own-candidates).
+
+### Four things worth knowing
+
+1. **A hosts entry speaks about exactly one name.** Pinning
+   `cdn.jsdelivr.net` says nothing about `yourcompany.com`, even when both
+   sit behind the same CDN. That is why the tool works in names, and why
+   "the web" needs a list of names — the domain table.
+
+2. **One provider's edge serves many of its names.** Cloudflare routes by
+   SNI: an address that is not even in a name's DNS answer still answers
+   for it. Fastly, CloudFront and Azure Front Door do the same. So one
+   measured edge can be pinned for a whole provider's names — which is what
+   `spinip apply cloudflare` does. GitHub, Bunny, Imperva and CacheFly run
+   per-customer pools: there, one edge is one customer's, and those names
+   are measured one by one.
+
+3. **The domain table says which names belong to which provider.** It is a
+   file in the repository (`src/domains.tsv`), every line measured by
+   resolving the name and reading the address back. `spinip domains`
+   prints it; `spinip --domains <file>` uses another one.
+
+4. **Two axes, and a pin is weighed on both.** A handshake is paid on
+   every request; a bandwidth only matters once there are bytes to move.
+   So the decision adds them up over a one-megabyte reference transfer: an
+   edge that answers 154 ms later but downloads 7× faster still wins a
+   megabyte (1.09 s against 6.13 s), and one that is slower on both axes
+   does not. The verdict line prints the trade in the same terms.
+
+### The rest of the verbs
+
 ```sh
 spinip                       # show the current data: cached rankings per preset, instantly
 spinip info                  # the default, spelled out: instant cache replay, never probes
-spinip check                 # run the verification and show the winners — reads only
-spinip apply <hostname>...  # pin a hostname to its fastest edge in /etc/hosts (the only sudo step)
-spinip apply --site <domain> # pin a domain and the names its pages load from the same edge network
-spinip apply                 # pin the whole built-in service set — every name each service is reached by
-spinip host                  # show the host table: what spinip has pinned in /etc/hosts
+spinip check                 # measure the providers' edges — reads only, never writes
+spinip check cloudflare      # one provider: its edges, ranked
+spinip domains               # the domain table: the names each provider answers for
+spinip site                  # the service library: known hosts and a probe path that returns bytes
+spinip apply --site <domain> # a domain and the names its pages load from the same edge network
+spinip host                  # what spinip has pinned in /etc/hosts
 spinip clean                 # remove the spinip block from /etc/hosts
 spinip service start         # re-verify every 6 h via launchd/systemd/schtasks
-spinip cloudflare            # a preset name as a plain argument — same as --preset (cf works too)
-spinip test github.com hf.co # speedtest: DoH-resolve, find which CDNs serve it, rank the edges
-spinip github.com            # shorthand: a bare domain routes into test
 spinip --force               # rescan everything now, ignoring the cache
 spinip check --lite          # metered link: cap every download at the first 64 KiB
-spinip speedtest cdn.jsdelivr.net  # speedtest any site (spinip test is the short spelling)
-spinip domains                # list the domain table: the names each provider answers for
-spinip test cdn.jsdelivr.net --prefer cloudflare   # race just one provider's candidates
-spinip --config spinip.json  # your own candidate list, measured as given
 spinip -v                    # the table view (default: compact tree); -V lists everything live
 ```
 
@@ -378,8 +444,33 @@ cached answers do not block.
 
 ## Your own candidates
 
-`spinip.json` names the addresses to measure, instead of sampling a
-provider's published ranges:
+`spinip.json` has three sections, and each one answers a different
+question.
+
+**Which names to accelerate.** The list is the whole set: spinip
+accelerates exactly these, and nothing else.
+
+```json
+{
+  "accelerate": ["github.com", "cdn.jsdelivr.net", "mycompany.com"]
+}
+```
+
+**Which addresses a hostname is measured against.** The array replaces the
+resolver's answer with your own list.
+
+```json
+{
+  "hosts": {
+    "github.com": ["140.82.112.3", "140.82.113.4"]
+  }
+}
+```
+
+**Which addresses a provider is measured against.** The array replaces a
+built-in preset's sampled candidates and keeps its host; the object form
+names the host too, so it can introduce a preset the binary never heard
+of.
 
 ```json
 {
@@ -390,11 +481,9 @@ provider's published ranges:
 }
 ```
 
-The array form replaces a built-in preset's candidates and keeps its host;
-the object form names the host too, so it can introduce a preset the
-binary never heard of. The same addresses are measured in the same order
-every time — which is what makes a run repeatable, and what lets a test
-drive the whole path without asking a range for a fresh sample.
+The same addresses are measured in the same order every time — which is
+what makes a run repeatable, and what lets a test drive the whole path
+without asking a range for a fresh sample.
 
 ## How it works
 
@@ -534,26 +623,28 @@ changed — a runner keeps its pins, so the sudo prompt does not repeat.
 - [x] M5 — `--lite` metered mode, `--prefer` provider filter, HTTP status + failure attribution
 - [x] M6 — the same code as a library: a C ABI, plus SQLite and DuckDB extensions
 - [x] M7 — pinning a hostname (`spinip apply example.com`): the pin is written against the name you asked for
+- [x] M8 — the domain table: the names each provider answers for, derived by measurement, and the macro path that pins them
 
 ## Start here
 
 ```sh
-spinip check cloudflare     # measure a provider's edges and print the ranking
+spinip domains              # what can be accelerated, and by whom
+spinip speedtest github.com # how fast is this one site, from here
 spinip apply github.com     # pin that hostname to its fastest edge
-spinip apply                # refresh the hostnames already pinned
-spinip --config spinip.json check mycdn   # measure your own list, the same way every time
+spinip apply                # pin everything spinip knows
 ```
 
-A config can also name the addresses for a hostname, the way it names them
-for a provider — then that list is the whole pool, and the resolver is not
-asked anything:
+And the two things worth setting up once:
 
 ```json
 {
-  "hosts": {
-    "github.com": ["140.82.112.3", "140.82.113.4"]
-  }
+  "accelerate": ["github.com", "cdn.jsdelivr.net", "mycompany.com"]
 }
+```
+
+```sh
+spinip --config spinip.json apply   # accelerate exactly these
+spinip service start                # and keep them fresh
 ```
 
 ## License

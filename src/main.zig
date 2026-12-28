@@ -51,6 +51,7 @@ const usage =
     \\      --prefer <name>            domain tests only: race just this provider's candidates (cloudflare | cf | fastly | ...)
     \\      --preset <name>            built-in CIDR set: cloudflare | fastly | cloudfront | bunny | gcore | imperva | cachefly | frontdoor
     \\      --domains <path>           a custom domain table (TSV: name, tab, provider) instead of the built-in one
+    \\      --no-verify               trust each provider's edge for its names: no per-name check, fast, unproven
     \\      --config <path>            provider config (spinip.json): the candidate list for a preset
     \\      --concurrency <n>          max parallel probes (default 128)
     \\      --tsv                      wide TSV: one row per target — preset, top1..3, dns default, on, status
@@ -580,9 +581,31 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
                     try appendMacro(arena, &macro, table, pr.name);
                 }
             }
+            // A name two providers serve (jsdelivr is on Fastly and
+            // Cloudflare) cannot take one provider's edge: which one is
+            // faster is a question only a measurement answers. Those names
+            // are measured on their own.
+            for (macro.items) |g| {
+                for (g.names) |n| {
+                    if (tableProviders(table, n) > 1) try appendTarget(arena, &precise, n);
+                }
+            }
+            for (macro.items) |*g| {
+                var kept: std.ArrayList([]const u8) = .empty;
+                for (g.names) |n| {
+                    if (tableProviders(table, n) > 1) continue;
+                    try kept.append(arena, n);
+                }
+                g.names = kept.items;
+            }
             if (parsed.site) |d| {
                 try appendTarget(arena, &precise, d);
                 for (try siteNames(init, arena, d, probe_out)) |n| try appendTarget(arena, &precise, n);
+            }
+            if (macro.items.len == 0 and precise.items.len == 0 and cfg.accelerate.len > 0) {
+                // The user wrote down what they want accelerated: that
+                // list is the whole set.
+                for (cfg.accelerate) |n| try appendTarget(arena, &precise, n);
             }
             if (macro.items.len == 0 and precise.items.len == 0) {
                 // The default is the whole set: every provider's names
@@ -1806,6 +1829,9 @@ const PinShared = struct {
     provider: []const u8,
     names: []const []const u8,
     max_body: u64,
+    /// Take the edge on trust: no handshake, no comparison — the way the
+    /// Cloudflare IP tools do it.
+    no_verify: bool = false,
     results: []?atomic.Entry,
     /// How many names were checked and how many were pinned — the run
     /// speaks while it works, because a table with thousands of names
@@ -1835,10 +1861,18 @@ fn pinWorker(sh: *PinShared, worker: usize, workers: usize, arena_state: *std.he
         // take hours, and the handshake is the part every request pays.
         var discard_buf: [8]u8 = undefined;
         var discarding: Io.Writer.Discarding = .init(&discard_buf);
-        const res = doh.resolveOne(sh.io, arena, name, &discarding.writer) catch continue;
-        if (res.ips.len == 0) continue;
-        const base_ms = prober.verifyProbe(sh.io, arena, res.ips[0], name) orelse continue;
-        if (ms > base_ms * 1.2) continue;
+        const res = doh.resolveOne(sh.io, arena, name, &discarding.writer) catch {
+            _ = sh.checked.fetchAdd(1, .monotonic);
+            continue;
+        };
+        if (res.ips.len == 0) {
+            _ = sh.checked.fetchAdd(1, .monotonic);
+            continue;
+        }
+        if (!sh.no_verify) {
+            const base_ms = prober.verifyProbe(sh.io, arena, res.ips[0], name) orelse continue;
+            if (ms > base_ms * 1.2) continue;
+        }
         const note = if (sh.edge.colo.len > 0)
             std.fmt.allocPrint(arena, " {s} edge · tls {d:.0}ms {s} {s}", .{ sh.provider, ms, sh.rate, sh.edge.colo }) catch continue
         else
@@ -1868,6 +1902,15 @@ fn loadTable(init: std.process.Init, arena: std.mem.Allocator, path: ?[]const u8
         return error.CannotReadTable;
     };
     return domtable.Table.parse(arena, text);
+}
+
+/// How many providers the table says serve this name.
+fn tableProviders(table: domtable.Table, name: []const u8) usize {
+    var n: usize = 0;
+    for (table.entries) |e| {
+        if (std.mem.eql(u8, e.name, name)) n += 1;
+    }
+    return n;
 }
 
 /// A provider and the names the domain table gives it.

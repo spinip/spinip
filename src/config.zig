@@ -48,6 +48,10 @@ pub const HostEntry = struct {
 pub const Config = struct {
     entries: []const Entry = &.{},
     hosts: []const HostEntry = &.{},
+    /// The names this machine wants accelerated — the user's own traffic,
+    /// written by hand. When the list is there, it is the whole set:
+    /// spinip accelerates what the list says and nothing else.
+    accelerate: []const []const u8 = &.{},
 
     pub fn find(self: Config, name: []const u8) ?Entry {
         for (self.entries) |e| {
@@ -92,6 +96,19 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) !Config {
         }
     }
 
+    var accelerate: std.ArrayList([]const u8) = .empty;
+    // The "accelerate" section is optional: the names to accelerate.
+    if (root.object.get("accelerate")) |acc_value| {
+        seen = true;
+        if (acc_value != .array) return error.Malformed;
+        for (acc_value.array.items) |item| {
+            if (item != .string) return error.Malformed;
+            const name = std.mem.trim(u8, item.string, " \t\r");
+            if (name.len == 0) continue;
+            try accelerate.append(arena, name);
+        }
+    }
+
     // The "hosts" section is optional: it gives a hostname its own
     // candidate list, the same way a preset gets one.
     var hosts: std.ArrayList(HostEntry) = .empty;
@@ -115,7 +132,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) !Config {
     }
     // A config with neither section says nothing about anything.
     if (!seen) return error.Malformed;
-    return .{ .entries = out.items, .hosts = hosts.items };
+    return .{ .entries = out.items, .hosts = hosts.items, .accelerate = accelerate.items };
 }
 
 fn parseEntry(arena: std.mem.Allocator, name: []const u8, value: std.json.Value) !Entry {
