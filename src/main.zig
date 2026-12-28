@@ -12,7 +12,7 @@ const service = @import("service.zig");
 const sites = @import("sites.zig");
 const domtable = @import("domains.zig");
 
-pub const version = "0.7.1";
+pub const version = "0.8.0";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
