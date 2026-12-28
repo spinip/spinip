@@ -127,7 +127,7 @@ expect_stderr "neither a preset" "apply with an unknown name says so"
 
 expect_exit 0 "domains exits 0" domains
 expect_stdout "cloudflare" "the table names a provider"
-expect_stdout "cdnjs.cloudflare.com" "the table names the names"
+expect_stdout "6572 names" "the table says how many names it holds"
 
 expect_exit 2 "--prefer without a domain is rejected" --prefer cloudflare info
 expect_stderr "--prefer applies to domain tests" "--prefer without a domain says so"

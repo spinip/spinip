@@ -12,7 +12,7 @@ const service = @import("service.zig");
 const sites = @import("sites.zig");
 const domtable = @import("domains.zig");
 
-pub const version = "0.6.3";
+pub const version = "0.7.0";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
@@ -79,12 +79,14 @@ const usage =
     \\host, measured with the same funnel, so pinned-vs-default reads as a
     \\direct row comparison.
     \\
-    \\What `spinip apply` accelerates by default: the names in the domain
-    \\table — cloudflare (12), fastly (7), cloudfront (6), github (3),
-    \\bunny (1), frontdoor (1) — plus every name each service is reached by
-    \\— github (3), hf (3), jsdelivr, cdnjs, steam, epic, riot. The table
-    \\is a file in the repository (src/domains.tsv) and `spinip domains`
-    \\prints it; `--domains <file>` uses another one.
+    \\What `spinip apply` accelerates by default: every name in the domain
+    \\table — 6,572 names over seven providers (cloudflare 4,355,
+    \\cloudfront 1,458, fastly 499, imperva 145, frontdoor 53, bunny 32,
+    \\github 30) — plus every name each service is reached by — github (3),
+    \\hf (3), jsdelivr, cdnjs, steam, epic, riot — plus whatever this
+    \\machine had pinned. The table is a file in the repository
+    \\(src/domains.tsv) and `spinip domains` prints it; `--domains <file>`
+    \\uses another one.
     \\
     \\`apply` pins a hostname: the edge is written against the name you
     \\asked for, so the speed that was measured lands on the traffic you
