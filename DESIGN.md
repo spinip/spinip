@@ -104,10 +104,12 @@ Plus **your own list** — the names you actually use, written down:
 
 ### Look before you write
 
-`plan` and `apply` measure the same thing; `plan` writes nothing. The
-block can be printed, saved, read, edited — and installed later with one
-command that measures nothing again. A tool that edits `/etc/hosts` should
-be able to show you what it would do first.
+`plan` and `apply` measure the same thing; `plan` writes the block to a
+file (`~/.local/cache/spinip/hosts.txt` ✓ — beside the scan cache ✓)
+instead of into `/etc/hosts` ✓. The block can be read, edited — and
+installed later with one command that measures nothing again ✓. A tool
+that edits `/etc/hosts` should be able to show you what it would do
+first ✓.
 
 ### The run speaks
 

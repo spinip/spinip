@@ -139,10 +139,13 @@ hosts file stays as it is. Use it to see the block, keep it, install it
 later:
 
 ```sh
-spinip plan github                # print the block it would write
-spinip plan --out ~/spinip.hosts  # save it
-sudo spinip install ~/spinip.hosts # put it in place, one command, no measuring again
+spinip plan github                # write the block it would make, to the default file
+sudo spinip install               # put that file in place — one command, no measuring again
 ```
+
+The plan waits in `~/.local/cache/spinip/hosts.txt` ✓ — beside the scan
+cache, where the tool already keeps what it has measured ✓. `--out <path>`
+puts it elsewhere ✓ ("-" is stdout ✓).
 
 `spinip apply` is the same thing with the write done for you — one command,
 and the only privileged step in the tool.
