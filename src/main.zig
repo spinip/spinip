@@ -12,7 +12,7 @@ const service = @import("service.zig");
 const sites = @import("sites.zig");
 const domtable = @import("domains.zig");
 
-pub const version = "0.7.0";
+pub const version = "0.7.1";
 
 const usage =
     \\spinip — speed-pin the fastest edge IPs to your /etc/hosts
@@ -606,7 +606,7 @@ fn runInner(init: std.process.Init, out: *Io.Writer, err_out: *Io.Writer, args: 
             for (macro.items) |group| {
                 const def = cidr.findPreset(group.provider) orelse continue;
                 const edge = try providerBestEdge(init, arena, def, home_dir, probe_out, concurrency, max_body) orelse continue;
-                try pinProviderNames(init, arena, def, edge, group.names, &pins, max_body);
+                try pinProviderNames(init, arena, def, edge, group.names, &pins, probe_out, max_body);
             }
 
             for (precise.items) |host| {
@@ -1717,6 +1717,7 @@ fn pinProviderNames(
     edge: Edge,
     names: []const []const u8,
     pins: *std.ArrayList(atomic.Entry),
+    probe_out: *Io.Writer,
     max_body: u64,
 ) !void {
     if (names.len == 0) return;
@@ -1751,11 +1752,19 @@ fn pinProviderNames(
         threads[w] = std.Thread.spawn(.{}, pinWorker, .{ &shared, w, workers, &arenas[w] }) catch break;
         spawned += 1;
     }
+    // A run over thousands of names takes minutes; it says so while it
+    // works, from one thread that owns the narration writer.
+    const ticker = std.Thread.spawn(.{}, pinProgress, .{ &shared, def.name, probe_out }) catch null;
     for (0..spawned) |w| threads[w].join();
     for (0..workers) |w| pinWorker(&shared, w, workers, &arenas[w]);
+    shared.done.store(true, .release);
+    if (ticker) |t| t.join();
 
     // The entries are copied into the caller's arena while the workers'
     // arenas are still alive; they die with this function.
+    const checked = shared.checked.load(.monotonic);
+    const pinned = shared.pinned.load(.monotonic);
+    try probe_out.print("  {s}: {d} names checked, {d} pinned\n", .{ def.name, checked, pinned });
     for (shared.results) |r| {
         if (r) |e| {
             try pins.append(arena, .{
@@ -1765,6 +1774,26 @@ fn pinProviderNames(
                 .note = try arena.dupe(u8, e.note),
             });
         }
+    }
+}
+
+/// The narration while the names are checked: how many are done, how many
+/// were pinned.
+fn pinProgress(sh: *PinShared, provider: []const u8, probe_out: *Io.Writer) void {
+    var last: usize = 0;
+    while (true) {
+        // The Io's own sleep, on the same clock everything else uses.
+        Io.Clock.Duration.sleep(.{ .raw = .{ .nanoseconds = 2 * std.time.ns_per_s }, .clock = .awake }, sh.io) catch {};
+        const checked = sh.checked.load(.monotonic);
+        if (checked == last) {
+            // Nothing new: either the run is over or it is stuck. The
+            // workers stop first, so a quiet minute means the work is
+            // done.
+            if (sh.done.load(.acquire)) return;
+            continue;
+        }
+        last = checked;
+        probe_out.print("  {s}: {d} names checked, {d} pinned\n", .{ provider, checked, sh.pinned.load(.monotonic) }) catch {};
     }
 }
 
@@ -1778,6 +1807,13 @@ const PinShared = struct {
     names: []const []const u8,
     max_body: u64,
     results: []?atomic.Entry,
+    /// How many names were checked and how many were pinned — the run
+    /// speaks while it works, because a table with thousands of names
+    /// takes minutes.
+    checked: std.atomic.Value(usize) = .init(0),
+    pinned: std.atomic.Value(usize) = .init(0),
+    /// Set when the workers are done, so the narration thread stops.
+    done: std.atomic.Value(bool) = .init(false),
 };
 
 fn pinWorker(sh: *PinShared, worker: usize, workers: usize, arena_state: *std.heap.ArenaAllocator) void {
@@ -1789,7 +1825,10 @@ fn pinWorker(sh: *PinShared, worker: usize, workers: usize, arena_state: *std.he
         // Does the edge answer for this name? One handshake with the
         // name's own SNI: a provider edge carries the names it serves,
         // and nothing else.
-        const ms = prober.verifyProbe(sh.io, arena, sh.edge.ip, name) orelse continue;
+        const ms = prober.verifyProbe(sh.io, arena, sh.edge.ip, name) orelse {
+            _ = sh.checked.fetchAdd(1, .monotonic);
+            continue;
+        };
         // The resolver's own answer, measured the same way — the bar a
         // pin has to clear. Only the handshake is compared here: a
         // download per name would make a table with thousands of names
@@ -1807,6 +1846,8 @@ fn pinWorker(sh: *PinShared, worker: usize, workers: usize, arena_state: *std.he
         const owner = arena.dupe(u8, name) catch continue;
         const host = arena.dupe(u8, name) catch continue;
         sh.results[i] = .{ .owner = owner, .ip = sh.edge_text, .host = host, .note = note };
+        _ = sh.checked.fetchAdd(1, .monotonic);
+        _ = sh.pinned.fetchAdd(1, .monotonic);
     }
 }
 
