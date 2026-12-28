@@ -125,8 +125,8 @@ expect_stderr "needs at least one domain" "test without a domain says so"
 expect_exit 2 "apply with an unknown name is refused" apply nonsense
 expect_stderr "neither a preset" "apply with an unknown name says so"
 
-expect_exit 2 "install without a file is refused" install
-expect_stderr "install needs a file" "install without a file says so"
+expect_exit 1 "install without a plan says so" install
+expect_stderr "there is no plan" "install without a plan says what to do"
 
 expect_exit 0 "domains exits 0" domains
 expect_stdout "cloudflare" "the table names a provider"
